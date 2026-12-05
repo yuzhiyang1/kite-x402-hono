@@ -1,0 +1,300 @@
+name: Exact current nonce candidate validation
+on:
+  push:
+    branches: [codex/validate-hono-nonce-current-20261205]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE_SHA: 4f05d058e771cbce1b53b0e5c86a74033ff9beba
+      BASE_SHA: 4b734c841374d08cd9c74180177c64442b2ee303
+      SOURCE_BLOBS: '{"README.md": "7f8e9d7c306a6c4f4ce1a8ee7b5f6c6de83a7d82", "src/nonce-guard.ts": "4beee685e0fb2b03f733e7dd4563cd5bff82c5a7", "tests/nonce-guard-clock-payment.test.ts": "36416302dade6e5fc018228f5da26d2528577f04", "tests/nonce-guard-clock-rollback.test.ts": "6cff4b04fbe1323b75fa6ee4d7e0426ed6b5f214"}'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 4f05d058e771cbce1b53b0e5c86a74033ff9beba
+      - name: Verify exact source commit
+        run: |
+          python - <<'PY'
+          import os, subprocess
+          assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == os.environ["SOURCE_SHA"]
+          PY
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - name: Original nonce with final regression fixtures
+        run: |
+          python - <<'PY'
+          """在精确源码上回放原nonce实现，finally恢复，原失败与后续完整套件分开计数。"""
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          w = Path.cwd()
+          source = os.environ['SOURCE_SHA']
+          base = os.environ['BASE_SHA']
+          expected = json.loads(os.environ['SOURCE_BLOBS'])
+          assert subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode().strip() == source
+          actual = lambda path: subprocess.check_output(['git', 'hash-object', path]).decode().strip()
+          assert {path: actual(path) for path in expected} == expected
+          assert subprocess.check_output(['bun', '--version']).decode().strip() == '1.4.2'
+          subprocess.run(['git', 'fetch', 'origin', base], check=True)
+          path = w / 'src/nonce-guard.ts'
+          fixed = path.read_bytes()
+          original = subprocess.check_output(['git', 'show', base + ':src/nonce-guard.ts'])
+          original_blob = subprocess.check_output(['git', 'rev-parse', base + ':src/nonce-guard.ts']).decode().strip()
+          fixtures = ['tests/nonce-guard-clock-payment.test.ts', 'tests/nonce-guard-clock-rollback.test.ts']
+          try:
+              path.write_bytes(original)
+              assert actual('src/nonce-guard.ts') == original_blob
+              q = subprocess.run(['bun', 'test', *fixtures], capture_output=True, env=dict(os.environ, NO_COLOR='1'))
+          finally:
+              path.write_bytes(fixed)
+          output = (q.stdout + q.stderr).decode('utf-8', 'replace')
+          print(output, flush=True)
+          assert q.returncode == 1
+          assert re.search(r'\b3 pass\b', output) and re.search(r'\b7 fail\b', output)
+          failed = sorted(set(re.findall(r'^\(fail\) (.+?)(?: \[[\d.]+ms\])?$', output, re.M)))
+          assert len(failed) == 7 and any('clock rollback before settlement' in name for name in failed)
+          calls = {event: len(re.findall(r'^[+ ]+"' + event + r'",?$', output, re.M)) for event in ['verify', 'upstream', 'settle']}
+          assert set(calls.values()) == {2}, '原版真实app模拟没有呈现两次调用，不能只凭预期失败计数通过'
+          assert re.search(r'^\+\s+"status": 200,?$', output, re.M)
+          assert {path: actual(path) for path in expected} == expected
+          report = {'source': source, 'base': base, 'originalSourceBlob': original_blob,
+                    'fixtureBlobs': {p: actual(p) for p in fixtures}, 'sourceRestored': True,
+                    'tests': 10, 'passed': 3, 'failed': 7, 'failedNames': failed,
+                    'paymentSimulationCalls': calls, 'realPaymentOrRPCClaimed': False}
+          (w / 'reports').mkdir(exist_ok=True)
+          (w / 'reports/nonce-clock-original.json').write_text(json.dumps(report, indent=2) + '\n')
+          print('HONO_NONCE_CLOCK_ORIGINAL ' + json.dumps(report), flush=True)
+          PY
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - name: Summarize exact-source coverage results
+        run: |
+          python - <<'PY'
+          """读取实际JUnit及lcov结果，核对全部807项及新增十项都在完整套件执行。"""
+          import json
+          import os
+          import re
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          w = Path.cwd()
+          source, base = os.environ['SOURCE_SHA'], os.environ['BASE_SHA']
+          blobs = json.loads(os.environ['SOURCE_BLOBS'])
+          assert subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode().strip() == source
+          actual = lambda p: subprocess.check_output(['git', 'hash-object', p]).decode().strip()
+          assert {p: actual(p) for p in blobs} == blobs
+          manifest = {p: actual(p) for p in ['package.json', 'package-lock.json']}
+          assert all(blob == subprocess.check_output(['git', 'rev-parse', base + ':' + p]).decode().strip() for p, blob in manifest.items())
+          cases = list(ET.parse(w / 'reports/junit.xml').iter('testcase'))
+          assert len(cases) == 807 and not any(list(case) for case in cases if any(child.tag in {'failure', 'error', 'skipped'} for child in case))
+          new = []
+          for file in ['tests/nonce-guard-clock-payment.test.ts', 'tests/nonce-guard-clock-rollback.test.ts']:
+              new += re.findall(r'test\("([^"\n]+)"', (w / file).read_text())
+          assert len(new) == 10 and all(name in {case.attrib['name'] for case in cases} for name in new)
+          lcov = (w / 'coverage/lcov.info').read_text()
+          blocks = [block for block in lcov.split('end_of_record') if re.search(r'(?m)^SF:(?:.*/)?src/nonce-guard\.ts$', block)]
+          assert len(blocks) == 1
+          coverage = {key: int(re.search(r'(?m)^' + key + r':(\d+)$', blocks[0])[1]) for key in ['LF', 'LH', 'FNF', 'FNH']}
+          assert coverage['LF'] > 0 and coverage['LF'] == coverage['LH'] and coverage['FNF'] == coverage['FNH']
+          report = {'source': source, 'base': base, 'sourceBlobs': blobs, 'manifestBlobs': manifest,
+                    'node': subprocess.check_output(['node', '--version']).decode().strip(),
+                    'bun': subprocess.check_output(['bun', '--version']).decode().strip(),
+                    'tests': 807, 'passed': 807, 'failed': 0, 'skipped': 0, 'newTestsExecuted': new,
+                    'nonceCoverage': coverage, 'defaultTestTimeoutPreserved': True,
+                    'auditPassedClaimed': False, 'wholeCanonicalGatePassedClaimed': False,
+                    'realPaymentOrRPCClaimed': False}
+          (w / 'reports/nonce-clock-fixed.json').write_text(json.dumps(report, indent=2) + '\n')
+          print('HONO_NONCE_CLOCK_FIXED ' + json.dumps(report), flush=True)
+          PY
+      - run: npm run build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        run: bun dist/acceptance-report.js > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed nonce package and exact source boundary
+        run: |
+          python - <<'PY'
+          """只调整既有回归的导入地址，在干净消费目录检查真实安装包；不改断言。"""
+          import hashlib
+          import re
+          from pathlib import Path
+
+          FIXTURES = ['tests/nonce-guard-clock-payment.test.ts', 'tests/nonce-guard-clock-rollback.test.ts']
+          PRELOAD = '''// 运行时仅允许loopback fetch，模拟验收不能访问公共RPC或服务。
+          const originalFetch = globalThis.fetch;
+          globalThis.fetch = (input, init) => {
+            const value = typeof input === "string" || input instanceof URL ? input : input.url;
+            const url = new URL(value);
+            if (!["127.0.0.1", "[::1]"].includes(url.hostname)) {
+              return Promise.reject(new Error("External fetch prohibited in local package validation"));
+            }
+            return originalFetch(input, init);
+          };
+          '''
+
+
+          def adapt_package_tests(source: Path, consumer: Path):
+              test_dir = consumer / 'package-tests'
+              test_dir.mkdir(exist_ok=True)
+              inputs = FIXTURES + ['tests/helpers.ts']
+              records = {}
+              names = []
+              for name in inputs:
+                  original = (source / name).read_text(encoding='utf-8')
+                  text = original
+                  if name in FIXTURES:
+                      old = 'from "../src/nonce-guard.js"'
+                      assert text.count(old) == 1
+                      text = text.replace(old, 'from "kite-x402-hono"')
+                      names.extend(re.findall(r'test\("([^"\n]+)"', original))
+                  else:
+                      changes = {
+                          'from "../src/index.js"': 'from "kite-x402-hono"',
+                          'import type { FetchUpstream } from "../src/proxy.js";':
+                              'type FetchUpstream = NonNullable<import("kite-x402-hono").AppOptions["fetchUpstream"]>;',
+                          'import("../src/idempotency.js")': 'import("kite-x402-hono")',
+                      }
+                      for old, new in changes.items():
+                          assert text.count(old) == 1
+                          text = text.replace(old, new)
+                  assert '../src/' not in text
+                  dest = test_dir / Path(name).name
+                  dest.write_text(text, encoding='utf-8', newline='\n')
+                  records[name] = dict(sourceTextSHA256=hashlib.sha256(original.encode()).hexdigest(),
+                                       adaptedTextSHA256=hashlib.sha256(text.encode()).hexdigest(),
+                                       destination=str(dest.relative_to(consumer)).replace('\\', '/'),
+                                       onlyImportsOrTypeImportsAdapted=True)
+              assert len(names) == len(set(names)) == 10
+              (consumer / 'package-preload.ts').write_text(PRELOAD, encoding='utf-8', newline='\n')
+              return dict(inputs=records, expectedNames=names, assertionBodiesChanged=False)
+
+          """在原官方消费步骤之后读取同一tarball，并追加安装包入口的10项原回归。"""
+          import base64
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tarfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          # adapt_package_tests/FIXTURES由已审查私有helper嵌入；不改原回归断言。
+          root = Path.cwd()
+          consumer = Path(os.environ['RUNNER_TEMP']) / 'package-smoke'
+          inputs = dict(source=os.environ['SOURCE_SHA'], base=os.environ['BASE_SHA'], codeBlobs=json.loads(os.environ['SOURCE_BLOBS']))
+          source = inputs['source']
+          git = lambda *args: subprocess.check_output(['git', *args], text=True).strip()
+          assert git('rev-parse', 'HEAD') == source and not git('diff', '--name-only')
+          assert {p:git('hash-object','--path='+p,p) for p in inputs['codeBlobs']} == inputs['codeBlobs']
+          manifest_blobs = {p: git('hash-object', '--path='+p, p) for p in ['package.json','package-lock.json']}
+          assert all(blob == git('rev-parse', inputs['base']+':'+p) for p,blob in manifest_blobs.items())
+          cases = list(ET.parse(root / 'reports/junit.xml').iter('testcase'))
+          assert len(cases) == 807 and not any(case.find(tag) is not None for case in cases for tag in ['failure','error','skipped'])
+          coverage = {}
+          for block in (root / 'coverage/lcov.info').read_text(encoding='utf-8').split('end_of_record'):
+              fields = dict(line.split(':', 1) for line in block.splitlines() if line.startswith(('SF:','LF:','LH:','FNF:','FNH:')))
+              if fields.get('SF','').replace('\\','/').endswith('src/nonce-guard.ts'):
+                  coverage = {k:int(fields[k]) for k in ['LF','LH','FNF','FNH']}
+          assert coverage['LF'] > 0 and coverage['LF'] == coverage['LH'] and coverage['FNF'] > 0 and coverage['FNF'] == coverage['FNH']
+          package = json.loads((root / 'package.json').read_text(encoding='utf-8'))
+          archive = root / (package['name'] + '-' + package['version'] + '.tgz')
+          integrity = 'sha512-' + base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+          consumer_lock = json.loads((consumer / 'package-lock.json').read_text(encoding='utf-8'))
+          installed = consumer_lock['packages']['node_modules/kite-x402-hono']
+          assert installed['integrity'] == integrity and installed['resolved'].startswith('file:')
+          dist_hashes = {}
+          with tarfile.open(archive) as tar:
+              assert all((p.name == 'package' or p.name.startswith('package/')) and '..' not in Path(p.name).parts
+                         and not p.issym() and not p.islnk() for p in tar.getmembers())
+              files = {p.name.removeprefix('package/'): p for p in tar.getmembers() if p.isfile()}
+              assert not any(p.startswith(('node_modules/','tests/','reports/','coverage/','src/')) or p == '.env' or (p.startswith('.env.') and p != '.env.example') for p in files)
+              for name in ['nonce-guard.js','nonce-guard.d.ts','index.js','index.d.ts']:
+                  content = tar.extractfile(files['dist/' + name]).read()
+                  assert content == (root / 'dist' / name).read_bytes() == (consumer / 'node_modules/kite-x402-hono/dist' / name).read_bytes()
+                  dist_hashes[name] = hashlib.sha256(content).hexdigest()
+          adapter = adapt_package_tests(root, consumer)
+          (consumer / 'reports').mkdir(exist_ok=True)
+          args = ['bun','test','--preload',str(consumer / 'package-preload.ts'),
+                  *[str(consumer / 'package-tests' / Path(p).name) for p in FIXTURES],
+                  '--reporter=junit','--reporter-outfile=reports/package-nonce-junit.xml']
+          q = subprocess.run(args, cwd=consumer, capture_output=True, text=True, encoding='utf-8')
+          print(q.stdout + q.stderr, flush=True)
+          assert q.returncode == 0
+          nonce_xml = (consumer / 'reports/package-nonce-junit.xml').read_bytes()
+          (root / 'reports/package-nonce-junit.xml').write_bytes(nonce_xml)
+          nonce_cases = list(ET.fromstring(nonce_xml).iter('testcase'))
+          assert len(nonce_cases) == 10 and {p.attrib['name'] for p in nonce_cases} == set(adapter['expectedNames'])
+          assert not any(p.find(tag) is not None for p in nonce_cases for tag in ['failure','error','skipped'])
+          entry = subprocess.check_output(['bun','--preload',str(consumer / 'package-preload.ts'),'-e',
+              'console.log(import.meta.resolve("kite-x402-hono"))'],cwd=consumer,text=True).strip()
+          assert entry == (consumer / 'node_modules/kite-x402-hono/dist/index.js').as_uri()
+          q = subprocess.run(['npm','audit','--omit=dev','--audit-level=high','--json'], cwd=consumer, capture_output=True, text=True)
+          print(q.stdout, flush=True)
+          audit = json.loads(q.stdout)
+          assert q.returncode == 0 and not audit.get('error') and audit['metadata']['vulnerabilities']['total'] == 0
+          versions = {name:dict(locked=consumer_lock['packages']['node_modules/'+name]['version'],
+              installed=json.loads((consumer / 'node_modules' / name / 'package.json').read_text(encoding='utf-8'))['version'])
+              for name in ['@x402/core','@x402/evm','@x402/hono','hono','viem','ox','ws']}
+          assert all(v['locked'] == v['installed'] for v in versions.values())
+          root_versions = {name:json.loads((root / 'node_modules' / name / 'package.json').read_text(encoding='utf-8'))['version']
+              for name in ['viem','ox','ws']}
+          root_lock = json.loads((root / 'package-lock.json').read_text(encoding='utf-8'))
+          assert all(root_lock['packages']['node_modules/'+name]['version'] == version for name,version in root_versions.items())
+          assert root_versions == {'viem':'2.56.8','ox':'0.14.45','ws':'8.23.0'}
+          assert git('diff','--name-only') == 'package-lock.json'
+          assert {p:git('hash-object','--path='+p,p) for p in inputs['codeBlobs']} == inputs['codeBlobs']
+          report = dict(inputs=inputs, codeSource=source, sourceTests=807, sourceFailed=0, sourceSkipped=0,
+              nonceCoverage=coverage, packageNonce=dict(tests=10,passed=10,failed=0,skipped=0,methodNames=adapter['expectedNames']),
+              consumerImportAdapter=adapter, actualPackageEntry=entry, packageIntegrity=integrity,
+              packageSHA256=hashlib.sha256(archive.read_bytes()).hexdigest(), packageFileCount=len(files), distSHA256=dist_hashes,
+              canonicalConsumerStepPreserved=True, rootAuditPassedInPrecedingStrictStep=True,
+              consumerAudit=dict(commandExit=0,vulnerabilities=audit['metadata']['vulnerabilities']),
+              rootResolvedVersions=root_versions, consumerResolvedVersions=versions,
+              manifestBlobs=manifest_blobs, isCompatibilityOverlay=False, isExactSourceCI=True, originalSourceGatePassed=False,
+              sourcePRReadyClaimed=False, realPaymentOrRPCClaimed=False, upstreamPRSubmitted=False, quotaCount=0)
+          (root / 'reports/nonce-package-current.json').write_text(json.dumps(report, indent=2)+'\n',encoding='utf-8')
+          print('NONCE_PACKAGE_CURRENT ' + json.dumps(report), flush=True)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
