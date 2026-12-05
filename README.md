@@ -377,6 +377,15 @@ Review and integration contracts for PRs #52–#61: [November review](docs/pr-re
 
 The optional `PrometheusMetricsExporter.incPaymentSettled` method requires a nonnegative `bigint` amount for both successful and failed settlements. Invalid amounts throw before any metric changes.
 
+### Optional signed-cookie helper
+
+`SignedCookieManager` is an optional exported HMAC helper, not default gateway
+authentication. It signs only well-formed Unicode strings and returns `null`
+for tokens containing unpaired UTF-16 surrogates, so UTF-8 replacement cannot
+authenticate a different JavaScript value. Existing well-formed ASCII, Unicode,
+empty and dotted values keep their exact token format; no Unicode normalization
+is applied. These helper checks do not establish a wallet login or payment.
+
 ### Optional structured error handler
 
 ```ts

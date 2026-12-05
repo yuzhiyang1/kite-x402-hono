@@ -1,5 +1,9 @@
 import crypto from "crypto";
 
+// UTF-8 会把孤立代理项替换为 U+FFFD；签名必须绑定原字符串，不能认证另一种 UTF-16 值。
+const isWellFormedUnicode = (value: string): boolean =>
+  Buffer.from(value, "utf8").toString("utf8") === value;
+
 export class SignedCookieManager {
   private secret: string;
 
@@ -10,6 +14,8 @@ export class SignedCookieManager {
   }
 
   public sign(value: string): string {
+    if (!isWellFormedUnicode(value))
+      throw new Error("Cookie value must be well-formed Unicode");
     const signature = crypto
       .createHmac("sha256", this.secret)
       .update(value)
@@ -18,6 +24,7 @@ export class SignedCookieManager {
   }
 
   public verify(signedValue: string): string | null {
+    if (!isWellFormedUnicode(signedValue)) return null;
     const lastDot = signedValue.lastIndexOf(".");
     if (lastDot === -1) return null;
 
