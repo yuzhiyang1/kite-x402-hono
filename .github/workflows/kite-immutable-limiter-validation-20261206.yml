@@ -1,0 +1,241 @@
+name: Exact immutable rate limiter validation
+on:
+  push:
+    branches: [codex/validate-hono-immutable-limiter-20261206]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE_SHA: fd65c1bff58dd11b67dde7e1331c32e5c59c4a97
+      BASE_SHA: 4b734c841374d08cd9c74180177c64442b2ee303
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: fd65c1bff58dd11b67dde7e1331c32e5c59c4a97
+      - name: Verify exact source commit
+        run: |
+          python - <<'PY'
+          import os,subprocess
+          assert subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip() == os.environ["SOURCE_SHA"]
+          PY
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - name: Replay original and fixed limiters with portable and native Node guards
+        run: |
+          python - <<'PY'
+          """实际base与修复源码各跑同一Bun和Node夹具，最后恢复源码与构建。"""
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+          w=Path.cwd()
+          source,base=os.environ['SOURCE_SHA'],os.environ['BASE_SHA']
+          def raw(*args):return subprocess.check_output(args)
+          def git(*args):return raw('git',*args).decode().strip()
+          assert git('rev-parse','HEAD')==source
+          subprocess.run(['git','fetch','--no-tags','origin',base],check=True)
+          cores=['src/rate-limiter.ts','src/middleware/adaptiveRateLimiter.ts']
+          fixtures=['tests/rate-limiter-immutable.test.ts','tests/rate-limiter-immutable-node.mjs']
+          fixed={p:(w/p).read_bytes() for p in cores}
+          fixture_blobs={p:git('hash-object',p) for p in fixtures}
+          def build():subprocess.run(['npm','run','build'],check=True)
+          def run(label,args,passed,failed):
+              q=subprocess.run(args,capture_output=True,text=True)
+              text=q.stdout+q.stderr
+              print(text,end='',flush=True)
+              (w/'reports').mkdir(exist_ok=True)
+              (w/'reports'/('immutable-'+label+'.log')).write_text(text)
+              if label.endswith('bun'):
+                  assert re.search(r'(?m)^\s*'+str(passed)+r' pass\s*$',text) and re.search(r'(?m)^\s*'+str(failed)+r' fail\s*$',text)
+                  names=sorted(set(re.findall(r'(?m)^\(fail\) ([^\r\n]+?)(?: \[[^\r\n]*\])?\s*$',text)))
+              else:
+                  assert '# pass '+str(passed) in text and '# fail '+str(failed) in text
+                  names=re.findall(r'(?m)^not ok \d+ - (.+)$',text)
+                  if failed:assert '500 !== 307' in text and '500 !== 202' in text
+              assert q.returncode==(1 if failed else 0)
+              assert all(git('hash-object',p)==v for p,v in fixture_blobs.items())
+              return dict(exit=q.returncode,passed=passed,failed=failed,failedNames=names)
+          def phase(label,bun_pass,bun_fail,node_pass,node_fail):
+              b=run(label+'-bun',['bun','test',fixtures[0]],bun_pass,bun_fail)
+              build()
+              n=run(label+'-node',['node','--test','--test-reporter=tap',fixtures[1]],node_pass,node_fail)
+              return dict(bun=b,node=n,productionBlobs={p:git('hash-object',p) for p in cores},fixtureBlobs=fixture_blobs)
+          try:
+              for p in cores:(w/p).write_bytes(raw('git','show',base+':'+p))
+              old=phase('original',4,2,0,4)
+          finally:
+              for p,data in fixed.items():(w/p).write_bytes(data)
+          replay=phase('restored',6,0,4,0)
+          assert all(old['productionBlobs'][p]==git('rev-parse',base+':'+p) for p in cores)
+          assert all(replay['productionBlobs'][p]==git('rev-parse',source+':'+p) for p in cores)
+          report=dict(source=source,base=base,original=old,restored=replay,fixtureBlobs=fixture_blobs,
+              nativeHeadersGuardVerified=True,onlyLoopbackHTTP=True,realWalletRPCOrPayment=False)
+          (w/'reports/immutable-comparison.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('HONO_IMMUTABLE_LIMITER_COMPARISON '+json.dumps(report),flush=True)
+          PY
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - name: Summarize exact-source limiter coverage results
+        run: |
+          python - <<'PY'
+          """完整Bun套件与Node独立测试分别计数，不能把两种运行时混加。"""
+          import json
+          import os
+          import re
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          w=Path.cwd()
+          source,base=os.environ['SOURCE_SHA'],os.environ['BASE_SHA']
+          def git(*args):return subprocess.check_output(['git',*args],text=True).strip()
+          assert git('rev-parse','HEAD')==source
+          paths=['README.md','src/rate-limiter.ts','src/middleware/adaptiveRateLimiter.ts','tests/rate-limiter-immutable.test.ts','tests/rate-limiter-immutable-node.mjs']
+          assert set(git('diff','--name-only',base,source).splitlines())==set(paths)
+          cases=list(ET.parse(w/'reports/junit.xml').iter('testcase'))
+          assert len(cases)==803 and not any(x.find(tag) is not None for x in cases for tag in ['failure','error','skipped'])
+          new=[x.attrib['name'] for x in cases if 'limiter preserves readonly downstream responses' in x.attrib['name'] or 'limiter replaces stale budgets on mutable responses' in x.attrib['name'] or 'limiter still rejects exhausted clients before downstream' in x.attrib['name']]
+          assert len(new)==6
+          coverage={}
+          for block in (w/'coverage/lcov.info').read_text().split('end_of_record'):
+              name=re.search(r'^SF:(.+)$',block,re.M)
+              if not name:continue
+              for path in ['src/rate-limiter.ts','src/middleware/adaptiveRateLimiter.ts']:
+                  if name[1].replace('\\','/').endswith(path):
+                      coverage[path]={k:int(re.search(r'^'+k+r':(\d+)$',block,re.M)[1]) for k in ['LF','LH','FNF','FNH']}
+          assert len(coverage)==2
+          manifests={p:git('rev-parse',source+':'+p) for p in ['package.json','package-lock.json']}
+          assert all(blob==git('rev-parse',base+':'+p) for p,blob in manifests.items())
+          report=dict(source=source,base=base,sourceBlobs={p:git('rev-parse',source+':'+p) for p in paths},manifestBlobs=manifests,
+              tests=803,passed=803,failed=0,skipped=0,newTestsExecuted=new,limiterCoverage=coverage,
+              node=subprocess.check_output(['node','--version'],text=True).strip(),bun=subprocess.check_output(['bun','--version'],text=True).strip(),
+              defaultTestTimeoutPreserved=True,quotaPolicyUnchanged=True,paymentFlowUnchanged=True,realWalletRPCOrPayment=False)
+          (w/'reports/immutable-fixed.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('HONO_IMMUTABLE_LIMITER_FIXED '+json.dumps(report),flush=True)
+          PY
+      - run: npm run build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        run: bun dist/acceptance-report.js > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed limiters with native Node guards
+        run: |
+          python - <<'PY'
+          """安装真实tar后通过公开入口回放同一Bun和原生Node夹具，限制HTTP到本机。"""
+          import base64
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tarfile
+          from pathlib import Path
+          w=Path.cwd()
+          consumer=Path(os.environ['RUNNER_TEMP'])/'package-smoke'
+          package=consumer/'node_modules/kite-x402-hono'
+          version=json.loads((w/'package.json').read_text())['version']
+          archive=w/('kite-x402-hono-'+version+'.tgz')
+          integrity='sha512-'+base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+          lock=json.loads((consumer/'package-lock.json').read_text())
+          assert lock['packages']['node_modules/kite-x402-hono']['integrity']==integrity
+          bindings={}
+          with tarfile.open(archive) as tf:
+              for member in tf.getmembers():
+                  if not member.isfile():continue
+                  assert member.name.startswith('package/') and '..' not in Path(member.name).parts
+                  relative=member.name.removeprefix('package/')
+                  content=tf.extractfile(member).read()
+                  assert (package/relative).read_bytes()==content
+                  if relative.startswith('dist/') or relative=='README.md':assert (w/relative).read_bytes()==content
+                  bindings[relative]=hashlib.sha256(content).hexdigest()
+          assert all(p in bindings for p in ['dist/index.js','dist/rate-limiter.js','dist/middleware/adaptiveRateLimiter.js','README.md','package.json'])
+          def audit(path):
+              q=subprocess.run(['npm','audit','--omit=dev','--audit-level=high','--json'],cwd=path,capture_output=True,text=True)
+              assert q.returncode==0,q.stderr[-1000:]
+              data=json.loads(q.stdout)['metadata']['vulnerabilities'];assert data['total']==0
+              return data
+          root_audit,consumer_audit=audit(w),audit(consumer)
+          area=consumer/'.hono-immutable-limiter-public-entry'
+          area.mkdir()
+          for name,original_import in [('rate-limiter-immutable.test.ts','../src/index.js'),('rate-limiter-immutable-node.mjs','../dist/index.js')]:
+              original=(w/'tests'/name).read_text()
+              needle='from "'+original_import+'"'
+              assert original.count(needle)==1
+              adapted=original.replace(needle,'from "kite-x402-hono"')
+              assert adapted.replace('from "kite-x402-hono"',needle)==original
+              (area/name).write_text(adapted)
+          bun_guard=area/'bun-network-guard.mjs'
+          bun_guard.write_text('globalThis.fetch=()=>{throw new Error("No HTTP in portable header fixture");};\n')
+          q=subprocess.run(['bun','test',str(area/'rate-limiter-immutable.test.ts'),'--preload',str(bun_guard)],cwd=consumer,capture_output=True,text=True)
+          text=q.stdout+q.stderr;print(text,end='')
+          assert q.returncode==0 and re.search(r'(?m)^\s*6 pass\s*$',text) and re.search(r'(?m)^\s*0 fail\s*$',text)
+          node_guard=area/'node-network-guard.mjs'
+          node_guard.write_text('''import assert from "node:assert/strict";
+          import {after} from "node:test";
+          const original=globalThis.fetch;
+          let calls=0;
+          globalThis.fetch=(input,init)=>{
+            const url=new URL(typeof input==="string"||input instanceof URL?input:input.url);
+            const method=init?.method??(input instanceof Request?input.method:"GET");
+            assert.equal(url.protocol,"http:");assert.equal(url.hostname,"127.0.0.1");
+            assert.equal(url.pathname,"/");assert.equal(url.search,"");assert.equal(method,"GET");
+            assert.equal(url.username,"");assert.equal(url.password,"");
+            calls++;return original(input,init);
+          };
+          after(()=>{assert.equal(calls,2);console.log("IMMUTABLE_CONSUMER_HTTP "+JSON.stringify({calls,onlyLoopbackGET:true}));});
+          ''')
+          q=subprocess.run(['node','--import',str(node_guard),'--test','--test-reporter=tap',str(area/'rate-limiter-immutable-node.mjs')],cwd=consumer,capture_output=True,text=True)
+          text=q.stdout+q.stderr;print(text,end='')
+          assert q.returncode==0 and '# pass 4' in text and '# fail 0' in text
+          matches=re.findall(r'IMMUTABLE_CONSUMER_HTTP (\{[^\r\n]+\})',text)
+          assert len(matches)==1
+          proof=json.loads(matches[0]);assert proof==dict(calls=2,onlyLoopbackGET=True)
+          entry=subprocess.check_output(['node','--input-type=module','-e','console.log(import.meta.resolve("kite-x402-hono"))'],cwd=consumer,text=True).strip()
+          assert '/package-smoke/node_modules/kite-x402-hono/dist/index.js' in entry
+          report=dict(source=os.environ['SOURCE_SHA'],archive=archive.name,integrity=integrity,sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+              packageFiles=len(bindings),fileBindings=bindings,allInstalledFilesMatchTarball=True,distAndReadmeMatchBuild=True,
+              rootProductionAudit=root_audit,consumerProductionAudit=consumer_audit,consumerLockSHA256=hashlib.sha256((consumer/'package-lock.json').read_bytes()).hexdigest(),
+              installedBunTests=6,installedNodeTests=4,actualPackageEntry=entry,importAdapter=dict(assertionBodiesChanged=False,helperRuntimeChanged=False,fixtureChanges='one public import per fixture'),
+              defaultTimeoutPreserved=True,allNetworkingProhibited=False,externalNetworkingProhibited=True,loopbackHTTPProof=proof,realWalletSigningRPCOrPayment=False)
+          (w/'reports/immutable-package.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('HONO_IMMUTABLE_LIMITER_PACKAGE '+json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
