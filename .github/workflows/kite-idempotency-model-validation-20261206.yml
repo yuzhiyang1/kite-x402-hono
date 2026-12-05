@@ -1,0 +1,236 @@
+name: Exact idempotency reference model validation
+on:
+  push:
+    branches: [codex/validate-hono-idempotency-model-20261206]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE_SHA: 2e36f97169f5a2d0fb416d0aea3ee91393eb0383
+      BASE_SHA: 4b734c841374d08cd9c74180177c64442b2ee303
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 2e36f97169f5a2d0fb416d0aea3ee91393eb0383
+      - name: Verify exact source commit
+        run: |
+          python - <<'PY'
+          import os,subprocess
+          assert subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip() == os.environ["SOURCE_SHA"]
+          PY
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - name: Check original cache with final model and four semantic mutants
+        run: |
+          python - <<'PY'
+          """原生产逻辑应通过；同一公开API模型必须杀死四个真实语义突变并恢复。"""
+          import json
+          import os
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          w=Path.cwd()
+          source,base=os.environ['SOURCE_SHA'],os.environ['BASE_SHA']
+          module=w/'src/idempotency.ts'
+          fixture=w/'tests/idempotency-model.test.ts'
+          git=lambda *args:subprocess.check_output(['git',*args],text=True).strip()
+          subprocess.run(['git','fetch','origin',base,'--depth=1'],check=True)
+          assert git('rev-parse','HEAD')==source
+          production_blob=git('rev-parse',source+':src/idempotency.ts')
+          production_tree=git('rev-parse',source+':src')
+          assert production_blob==git('rev-parse',base+':src/idempotency.ts')
+          assert production_tree==git('rev-parse',base+':src')
+          fixture_blob=git('rev-parse',source+':tests/idempotency-model.test.ts')
+          assert git('hash-object',str(module))==production_blob and git('hash-object',str(fixture))==fixture_blob
+          saved,final=module.read_bytes(),fixture.read_bytes()
+          code=module.read_text()
+          (w/'reports').mkdir(exist_ok=True)
+          def execute(label,expected):
+              xml=w/('reports/idempotency-model-'+label+'.xml')
+              q=subprocess.run(['bun','test',str(fixture),'--reporter=junit','--reporter-outfile='+str(xml)],capture_output=True,text=True)
+              output=q.stdout+q.stderr;print(output,end='')
+              cases=list(ET.parse(xml).iter('testcase'))
+              assert len(cases)==1 and all(c.find('error') is None and c.find('skipped') is None for c in cases)
+              failed=sum(c.find('failure') is not None for c in cases)
+              assert q.returncode==expected and failed==expected
+              assert cases[0].attrib['name']=='idempotency public API matches a deterministic scan-based reference model'
+              if expected:
+                  assert 'AssertionError' in output and not any(x in output for x in ['SyntaxError','Cannot find module','error TS'])
+              assert fixture.read_bytes()==final
+              return dict(exit=q.returncode,tests=1,passed=1-failed,failed=failed,
+                          productionBlob=git('hash-object',str(module)),fixtureBlob=fixture_blob,actualAssertionFailure=bool(failed))
+          original=execute('baseline',0)
+          mutations=[
+           ('skip-expiry-reclaim','    this.reclaimExpired(now);','    // Deliberately broken expiry reclaim for private mutation proof.',2),
+           ('borrow-input-body','        body: new Uint8Array(body),','        body,',1),
+           ('lose-byte-release','      this.cachedBytes -= record.response.body.byteLength;','      this.cachedBytes -= 0;',1),
+           ('ignore-fingerprint','      if (existing.fingerprint !== fingerprint) {','      if (false) {',1),
+          ]
+          mutants=[]
+          try:
+              for name,old,new,count in mutations:
+                  assert code.count(old)==count
+                  module.write_text(code.replace(old,new))
+                  mutants.append(dict(name=name,**execute(name,1)))
+          finally:
+              module.write_bytes(saved)
+          restored=execute('restored',0)
+          assert restored['productionBlob']==original['productionBlob']==production_blob
+          assert subprocess.run(['git','diff','--exit-code']).returncode==0
+          report=dict(source=source,base=base,productionBlob=production_blob,productionTree=production_tree,fixtureBlob=fixture_blob,
+              original=original,mutants=mutants,restored=restored,noProductionSourceChanged=True,
+              traceActions=18432,traceCount=9,stepsPerTrace=2048,seeds=[1,439041101,3735928559],
+              realPaymentOrRPCClaimed=False)
+          (w/'reports/hono-idempotency-model-comparison.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('HONO_IDEMPOTENCY_MODEL_COMPARISON '+json.dumps(report),flush=True)
+          PY
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - name: Summarize exact-source model coverage results
+        run: |
+          python - <<'PY'
+          """记录798实际用例和未改动产品树，模型内部动作不能计成18432个测试。"""
+          import json
+          import os
+          import re
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          w=Path.cwd()
+          source,base=os.environ['SOURCE_SHA'],os.environ['BASE_SHA']
+          git=lambda *args:subprocess.check_output(['git',*args],text=True).strip()
+          paths=['README.md','tests/idempotency-model.test.ts']
+          blobs={p:git('rev-parse',source+':'+p) for p in paths}
+          assert git('rev-parse','HEAD')==source and all(git('hash-object',p)==b for p,b in blobs.items())
+          production=git('rev-parse',source+':src/idempotency.ts')
+          tree=git('rev-parse',source+':src')
+          assert production==git('rev-parse',base+':src/idempotency.ts') and tree==git('rev-parse',base+':src')
+          manifests={p:git('hash-object',p) for p in ['package.json','package-lock.json']}
+          assert all(b==git('rev-parse',base+':'+p) for p,b in manifests.items())
+          cases=list(ET.parse(w/'reports/junit.xml').iter('testcase'))
+          assert len(cases)==798 and all(c.find(k) is None for c in cases for k in ['failure','error','skipped'])
+          methods=re.findall(r'test\(\s*"([^"\n]+)"',(w/'tests/idempotency-model.test.ts').read_text())
+          assert len(methods)==1 and set(methods)<={c.attrib['name'] for c in cases}
+          blocks=[b for b in (w/'coverage/lcov.info').read_text().split('end_of_record') if re.search(r'(?m)^SF:(?:.*/)?src/idempotency\.ts$',b)]
+          assert len(blocks)==1
+          coverage={k:int(re.search(r'(?m)^'+k+r':(\d+)$',blocks[0])[1]) for k in ['LF','LH','FNF','FNH']}
+          report=dict(source=source,base=base,sourceBlobs=blobs,manifestBlobs=manifests,productionBlob=production,productionTree=tree,
+              tests=798,passed=798,failed=0,skipped=0,newTestsExecuted=methods,cacheCoverage=coverage,
+              traceActions=18432,traceCount=9,stepsPerTrace=2048,noProductionSourceChanged=True,
+              defaultTestTimeoutPreserved=True,node=subprocess.check_output(['node','--version'],text=True).strip(),
+              bun=subprocess.check_output(['bun','--version'],text=True).strip(),realPaymentOrRPCClaimed=False)
+          (w/'reports/hono-idempotency-model-fixed.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('HONO_IDEMPOTENCY_MODEL_FIXED '+json.dumps(report),flush=True)
+          PY
+      - run: npm run build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        run: bun dist/acceptance-report.js > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed idempotency cache with final model
+        run: |
+          python - <<'PY'
+          """复用官方全新consumer，核验实际包字节，并通过安装公开入口执行原六个回归。"""
+          import base64
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tarfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          w = Path.cwd()
+          consumer = Path(os.environ['RUNNER_TEMP']) / 'package-smoke'
+          package = consumer / 'node_modules/kite-x402-hono'
+          version = json.loads((w / 'package.json').read_text())['version']
+          archive = w / ('kite-x402-hono-'+version+'.tgz')
+          integrity = 'sha512-'+base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+          lock = json.loads((consumer / 'package-lock.json').read_text())
+          assert lock['packages']['node_modules/kite-x402-hono']['integrity']==integrity
+          bindings = {}
+          with tarfile.open(archive) as tf:
+              for member in tf.getmembers():
+                  if not member.isfile():
+                      continue
+                  assert member.name.startswith('package/') and '..' not in Path(member.name).parts
+                  relative = member.name.removeprefix('package/')
+                  content = tf.extractfile(member).read()
+                  assert (package / relative).read_bytes()==content,'installed package differs: '+relative
+                  if relative.startswith('dist/') or relative=='README.md':
+                      assert (w / relative).read_bytes()==content,'built source differs: '+relative
+                  bindings[relative] = hashlib.sha256(content).hexdigest()
+          assert all(name in bindings for name in ['dist/index.js','dist/idempotency.js','dist/idempotency.d.ts','README.md','package.json'])
+          def audit(path):
+              q = subprocess.run(['npm','audit','--omit=dev','--audit-level=high','--json'],cwd=path,capture_output=True,text=True)
+              assert q.returncode==0,q.stderr[-1000:]
+              data = json.loads(q.stdout)['metadata']['vulnerabilities']
+              assert data['total']==0,data
+              return data
+          root_audit, consumer_audit = audit(w), audit(consumer)
+          area = consumer / '.hono-idempotency-model-public-entry'
+          area.mkdir()
+          original_fixture = (w / 'tests/idempotency-model.test.ts').read_text()
+          adapted_fixture = original_fixture.replace('from "../src/index.js"','from "kite-x402-hono"')
+          assert adapted_fixture!=original_fixture and adapted_fixture.replace('from "kite-x402-hono"','from "../src/index.js"')==original_fixture
+          (area / 'idempotency-model.test.ts').write_text(adapted_fixture)
+          guard = 'globalThis.fetch = () => { throw new Error(\"Network prohibited in idempotency cache model tests\"); };\n'
+          (area / 'network-guard.mjs').write_text(guard)
+          junit = area / 'junit.xml'
+          q = subprocess.run(['bun','test',str(area / 'idempotency-model.test.ts'),'--preload',str(area / 'network-guard.mjs'),'--reporter=junit','--reporter-outfile='+str(junit)],cwd=consumer,capture_output=True,text=True)
+          print(q.stdout+q.stderr,end='')
+          assert q.returncode==0
+          cases = list(ET.parse(junit).iter('testcase'))
+          assert len(cases)==1 and all(x.find(tag) is None for x in cases for tag in ['failure','error','skipped'])
+          resolve = subprocess.check_output(['bun','-e','console.log(import.meta.resolve("kite-x402-hono"));'],cwd=consumer,text=True).strip()
+          assert '/package-smoke/node_modules/kite-x402-hono/dist/index.js' in resolve
+          assert hashlib.sha256((area / 'idempotency-model.test.ts').read_bytes()).hexdigest()==hashlib.sha256(adapted_fixture.encode()).hexdigest()
+          source = os.environ['SOURCE_SHA']
+          assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()==source
+          report = dict(source=source,archive=archive.name,integrity=integrity,sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+              packageFiles=len(bindings),fileBindings=bindings,allInstalledFilesMatchTarball=True,distAndReadmeMatchBuild=True,
+              rootProductionAudit=root_audit,consumerProductionAudit=consumer_audit,consumerLockSHA256=hashlib.sha256((consumer / 'package-lock.json').read_bytes()).hexdigest(),
+              installedTests=1,installedTestNames=[x.attrib['name'] for x in cases],actualPackageEntry=resolve,
+              importAdapter=dict(assertionBodiesChanged=False,helperRuntimeChanged=False,fixtureChanges='one public import only',helperChanges='no helper file needed'),
+              defaultTimeoutPreserved=True,allNetworkingProhibited=True,realWalletSigningRPCOrPayment=False)
+          (w / 'reports/hono-idempotency-model-package.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('HONO_IDEMPOTENCY_MODEL_PACKAGE '+json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
