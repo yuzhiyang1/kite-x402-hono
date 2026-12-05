@@ -1,0 +1,233 @@
+name: Exact response cache candidate validation
+on:
+  push:
+    branches: [codex/validate-hono-response-cache-20261205]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE_SHA: 6493a550652a2599bdbcfbdd5288c3f925883fa6
+      BASE_SHA: 4b734c841374d08cd9c74180177c64442b2ee303
+      SOURCE_BLOBS: '{"README.md": "82451c16936d7499c1c011b9ea7a1b2a75eb160f", "src/response-caching.ts": "98e935f3328d52aecd1f5e8fece9f8ea34e2b347", "tests/response-cache-clock-rollback.test.ts": "1e678babf00cf1a3c048c11270cca7bff750fef6"}'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 6493a550652a2599bdbcfbdd5288c3f925883fa6
+      - name: Verify exact source commit
+        run: |
+          python - <<'PY'
+          import os,subprocess
+          assert subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip() == os.environ["SOURCE_SHA"]
+          PY
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - name: Original response cache with final regression fixture
+        run: |
+          python - <<'PY'
+          """同一最终fixture在实际上游原版回放；finally还原，再执行完整官方套件。"""
+          import json
+          import os
+          import re
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          w = Path.cwd()
+          source, base = os.environ['SOURCE_SHA'], os.environ['BASE_SHA']
+          blobs = json.loads(os.environ['SOURCE_BLOBS'])
+          git = lambda *args: subprocess.check_output(['git', *args], text=True).strip()
+          assert git('rev-parse', 'HEAD') == source and {p: git('hash-object', p) for p in blobs} == blobs
+          subprocess.run(['git', 'fetch', 'origin', base], check=True)
+          fixture = 'tests/response-cache-clock-rollback.test.ts'
+          core = w / 'src/response-caching.ts'
+          fixed = core.read_bytes()
+          (w / 'reports').mkdir(exist_ok=True)
+          try:
+              core.write_bytes(subprocess.check_output(['git', 'show', base+':src/response-caching.ts']))
+              original_blob = git('hash-object', str(core))
+              q = subprocess.run(['bun', 'test', fixture, '--reporter=junit', '--reporter-outfile=reports/response-cache-original-junit.xml'], capture_output=True)
+          finally:
+              core.write_bytes(fixed)
+          print((q.stdout+q.stderr).decode('utf-8', 'replace'), flush=True)
+          cases = list(ET.parse(w / 'reports/response-cache-original-junit.xml').iter('testcase'))
+          failed = [c.attrib['name'] for c in cases if c.find('failure') is not None or c.find('error') is not None]
+          assert q.returncode == 1 and len(cases) == 8 and len(failed) == 6
+          assert not any(c.find('skipped') is not None for c in cases)
+          assert {p: git('hash-object', p) for p in blobs} == blobs and not git('diff', '--name-only')
+          report = dict(source=source, base=base, originalSourceBlob=original_blob, fixtureBlob=blobs[fixture],
+              sourceRestored=True, tests=8, passed=2, failed=6, failedNames=failed, realPaymentOrRPCClaimed=False)
+          (w / 'reports/response-cache-clock-original.json').write_text(json.dumps(report, indent=2)+'\n')
+          print('HONO_CACHE_CLOCK_ORIGINAL '+json.dumps(report), flush=True)
+          PY
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - name: Summarize exact-source coverage results
+        run: |
+          python - <<'PY'
+          """读取完整官方覆盖率结果，八项回归必须包含其中，不重复累加原版和包回放。"""
+          import json
+          import os
+          import re
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          w = Path.cwd()
+          source, base = os.environ['SOURCE_SHA'], os.environ['BASE_SHA']
+          blobs = json.loads(os.environ['SOURCE_BLOBS'])
+          git = lambda *args: subprocess.check_output(['git', *args], text=True).strip()
+          assert git('rev-parse', 'HEAD') == source and {p: git('hash-object', p) for p in blobs} == blobs
+          manifests = {p: git('hash-object', p) for p in ['package.json', 'package-lock.json']}
+          assert all(v == git('rev-parse', base+':'+p) for p,v in manifests.items())
+          cases = list(ET.parse(w / 'reports/junit.xml').iter('testcase'))
+          assert len(cases) == 805 and not any(c.find(tag) is not None for c in cases for tag in ['failure','error','skipped'])
+          methods = re.findall(r'test\("([^"\n]+)"', (w / 'tests/response-cache-clock-rollback.test.ts').read_text())
+          assert len(methods) == len(set(methods)) == 8 and set(methods) <= {c.attrib['name'] for c in cases}
+          blocks = [b for b in (w / 'coverage/lcov.info').read_text().split('end_of_record') if re.search(r'(?m)^SF:(?:.*/)?src/response-caching\.ts$', b)]
+          assert len(blocks) == 1
+          coverage = {key: int(re.search(r'(?m)^'+key+r':(\d+)$', blocks[0])[1]) for key in ['LF','LH','FNF','FNH']}
+          assert coverage['LF'] == coverage['LH'] > 0 and coverage['FNF'] == coverage['FNH'] > 0
+          report = dict(source=source, base=base, sourceBlobs=blobs, manifestBlobs=manifests,
+              node=subprocess.check_output(['node','--version'],text=True).strip(), bun=subprocess.check_output(['bun','--version'],text=True).strip(),
+              tests=805, passed=805, failed=0, skipped=0, newTestsExecuted=methods, cacheCoverage=coverage,
+              defaultTestTimeoutPreserved=True, realPaymentOrRPCClaimed=False)
+          (w / 'reports/response-cache-clock-fixed.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('HONO_CACHE_CLOCK_FIXED '+json.dumps(report),flush=True)
+          PY
+      - run: npm run build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        run: bun dist/acceptance-report.js > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed response cache package and exact source boundary
+        run: |
+          python - <<'PY'
+          """只替换公开包入口导入，原八项断言和隔离Date mock不变。"""
+          import hashlib
+          import re
+          from pathlib import Path
+
+          FIXTURE = 'tests/response-cache-clock-rollback.test.ts'
+
+
+          def adapt_package_tests(source, consumer):
+              text = (source / FIXTURE).read_text(encoding='utf-8')
+              old = 'from "../src/response-caching.js"'
+              assert text.count(old) == 1
+              adapted = text.replace(old, 'from "kite-x402-hono"')
+              assert '../src/' not in adapted
+              dest = consumer / 'package-tests/response-cache-clock-rollback.test.ts'
+              dest.parent.mkdir(exist_ok=True)
+              dest.write_text(adapted,encoding='utf-8',newline='\n')
+              methods = re.findall(r'test\("([^"\n]+)"',text)
+              assert len(methods) == len(set(methods)) == 8
+              return dict(sourceTextSHA256=hashlib.sha256(text.encode()).hexdigest(),
+                  adaptedTextSHA256=hashlib.sha256(adapted.encode()).hexdigest(), expectedNames=methods,
+                  assertionBodiesChanged=False, onlyImportsAdapted=True, destination=str(dest.relative_to(consumer)).replace('\\','/'))
+
+          """官方消费步骤后核对同一真实包；根锁与空目录消费的版本、审计独立记录。"""
+          import base64
+          import json
+          import os
+          import subprocess
+          import tarfile
+          import xml.etree.ElementTree as ET
+
+          root = Path.cwd()
+          consumer = Path(os.environ['RUNNER_TEMP']) / 'package-smoke'
+          source, base = os.environ['SOURCE_SHA'], os.environ['BASE_SHA']
+          blobs = json.loads(os.environ['SOURCE_BLOBS'])
+          git = lambda *args: subprocess.check_output(['git',*args],text=True).strip()
+          assert git('rev-parse','HEAD') == source and not git('diff','--name-only')
+          assert {p:git('hash-object',p) for p in blobs} == blobs
+          fixed = json.loads((root / 'reports/response-cache-clock-fixed.json').read_text())
+          assert fixed['source'] == source and fixed['sourceBlobs'] == blobs and fixed['tests'] == 805
+          archive = root / ('kite-x402-hono-'+json.loads((root / 'package.json').read_text())['version']+'.tgz')
+          integrity = 'sha512-'+base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+          lock = json.loads((consumer / 'package-lock.json').read_text())
+          installed = lock['packages']['node_modules/kite-x402-hono']
+          assert installed['integrity'] == integrity and installed['resolved'].startswith('file:')
+          dist = {}
+          with tarfile.open(archive) as tar:
+              assert all(p.name.startswith('package/') and '..' not in Path(p.name).parts and not p.issym() and not p.islnk() for p in tar.getmembers())
+              files = {p.name.removeprefix('package/'):p for p in tar.getmembers() if p.isfile()}
+              assert not any(p.startswith(('node_modules/','tests/','reports/','coverage/','src/')) or p == '.env' or (p.startswith('.env.') and p != '.env.example') for p in files)
+              for name in ['response-caching.js','response-caching.d.ts','index.js','index.d.ts']:
+                  data = tar.extractfile(files['dist/'+name]).read()
+                  assert data == (root / 'dist' / name).read_bytes() == (consumer / 'node_modules/kite-x402-hono/dist' / name).read_bytes()
+                  dist[name] = hashlib.sha256(data).hexdigest()
+          adapter = adapt_package_tests(root,consumer)
+          # 仅测本地导出的cache类；预加载拦截任何误加的网络访问。
+          preload = consumer / 'no-network.ts'
+          preload.write_text('globalThis.fetch = () => { throw new Error("Network prohibited in cache package tests"); };\n')
+          q = subprocess.run(['bun','test','--preload',str(preload),str(consumer / adapter['destination']),
+              '--reporter=junit','--reporter-outfile='+str(root / 'reports/package-cache-junit.xml')],cwd=consumer,capture_output=True)
+          print((q.stdout+q.stderr).decode('utf-8','replace'),flush=True)
+          assert q.returncode == 0
+          cases = list(ET.parse(root / 'reports/package-cache-junit.xml').iter('testcase'))
+          assert len(cases) == 8 and {c.attrib['name'] for c in cases} == set(adapter['expectedNames'])
+          assert not any(c.find(tag) is not None for c in cases for tag in ['failure','error','skipped'])
+          entry = subprocess.check_output(['bun','-e','console.log(import.meta.resolve("kite-x402-hono"))'],cwd=consumer,text=True).strip()
+          assert entry == (consumer / 'node_modules/kite-x402-hono/dist/index.js').as_uri()
+          q = subprocess.run(['npm','audit','--omit=dev','--audit-level=high','--json'],cwd=consumer,capture_output=True,text=True)
+          print(q.stdout,flush=True)
+          audit = json.loads(q.stdout)
+          assert q.returncode == 0 and not audit.get('error') and audit['metadata']['vulnerabilities']['total'] == 0
+          versions = {name:dict(locked=lock['packages']['node_modules/'+name]['version'],
+              installed=json.loads((consumer / 'node_modules' / name / 'package.json').read_text())['version'])
+              for name in ['@x402/core','@x402/evm','@x402/hono','hono','viem','ox','ws']}
+          assert all(v['installed'] == v['locked'] for v in versions.values())
+          root_versions = {name:json.loads((root / 'node_modules' / name / 'package.json').read_text())['version'] for name in ['viem','ox','ws']}
+          root_lock = json.loads((root / 'package-lock.json').read_text())
+          assert root_versions == {'viem':'2.56.8','ox':'0.14.45','ws':'8.23.0'}
+          assert all(root_lock['packages']['node_modules/'+name]['version'] == v for name,v in root_versions.items())
+          assert not git('diff','--name-only') and {p:git('hash-object',p) for p in blobs} == blobs
+          report = dict(source=source,base=base,sourceBlobs=blobs,manifestBlobs=fixed['manifestBlobs'], sourceTests=805,sourceFailed=0,sourceSkipped=0,
+              cacheCoverage=fixed['cacheCoverage'],packageCache=dict(tests=8,passed=8,failed=0,skipped=0,methodNames=adapter['expectedNames']),
+              consumerImportAdapter=adapter,actualPackageEntry=entry,packageIntegrity=integrity,
+              packageSHA256=hashlib.sha256(archive.read_bytes()).hexdigest(),packageFileCount=len(files),distSHA256=dist,
+              canonicalConsumerStepPreserved=True,rootAuditPassedInPrecedingStrictStep=True,
+              rootResolvedVersions=root_versions,consumerResolvedVersions=versions,
+              consumerAudit=dict(commandExit=0,vulnerabilities=audit['metadata']['vulnerabilities']),
+              isExactSourceCI=True,isCompatibilityOverlay=False,realPaymentOrRPCClaimed=False,defaultProxyIntegrationClaimed=False)
+          (root / 'reports/response-cache-package.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('HONO_CACHE_PACKAGE_CURRENT '+json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
