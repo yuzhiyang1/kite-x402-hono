@@ -161,6 +161,13 @@ Compatibility notes:
 - Upstream actions happen before settlement. For non-idempotent POST operations,
   settlement failure does not undo the upstream action. Use an upstream with
   idempotency support; the wrapper does not provide exactly-once execution.
+- `UPSTREAM_TIMEOUT_MS` and client cancellation also bound the wait for an
+  upstream response when an injected `fetchUpstream` ignores its abort signal.
+  The gateway returns `504` (`upstream_timeout_or_abort`) without settlement,
+  skips a transport call if already cancelled, and attempts to cancel a late
+  response body. The transport remains responsible for stopping underlying I/O;
+  a timeout does not prove the upstream action was undone. Timers can only fire
+  when the JavaScript event loop is able to run.
 - A facilitator timeout may leave the on-chain settlement outcome unknown. An
   error response is not proof of no charge. Reconcile before retrying a payment.
 - `/healthz` and `/livez` provide lightweight process liveness checks without

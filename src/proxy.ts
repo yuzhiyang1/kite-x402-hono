@@ -131,6 +131,44 @@ export async function readLimited(
   return output;
 }
 
+/** 取消信号同时约束网关等待；传输实现仍负责停止自己的底层 I/O。 */
+async function fetchAbortable(
+  request: Request,
+  fetchUpstream: FetchUpstream,
+): Promise<Response> {
+  const { signal } = request;
+  signal.throwIfAborted();
+  let rejectAborted!: (reason: unknown) => void;
+  const aborted = new Promise<never>((_, reject) => {
+    rejectAborted = reject;
+  });
+  const onAbort = () => rejectAborted(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    // 先安装竞速的拒绝处理器，再调用可同步抛错或触发取消的自定义回调。
+    const pending = Promise.resolve()
+      .then(() => {
+        signal.throwIfAborted();
+        return fetchUpstream(request);
+      })
+      .then((response) => {
+        if (signal.aborted) {
+          // 调用方已收到超时；迟到正文不得继续读取或进入结算，也不等待清理完成。
+          try {
+            void response.body?.cancel().catch(() => {});
+          } catch {
+            /* best effort */
+          }
+          signal.throwIfAborted();
+        }
+        return response;
+      });
+    return await Promise.race([pending, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export async function proxy(
   request: Request,
   config: Config,
@@ -185,7 +223,7 @@ export async function proxy(
   if (request.signal.aborted) controller.abort();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
   try {
-    const upstream = await fetchUpstream(
+    const upstream = await fetchAbortable(
       new Request(target, {
         method: request.method,
         headers,
@@ -193,6 +231,7 @@ export async function proxy(
         signal: controller.signal,
         redirect: "manual",
       }),
+      fetchUpstream,
     );
     // Only 304 is a supported non-2xx success; refuse other 3xx without settlement.
     // Never follow redirects with the injected credential.
