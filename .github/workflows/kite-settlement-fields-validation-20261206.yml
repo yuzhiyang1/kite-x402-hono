@@ -1,0 +1,217 @@
+name: Exact settlement event fields validation
+on:
+  push:
+    branches: [codex/validate-hono-settlement-fields-20261206]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE_SHA: 63814220eacbccc3882f40bc9e0c6db56d1ae122
+      BASE_SHA: 4b734c841374d08cd9c74180177c64442b2ee303
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 63814220eacbccc3882f40bc9e0c6db56d1ae122
+      - name: Verify exact source commit
+        run: |
+          python - <<'PY'
+          import os,subprocess
+          assert subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip() == os.environ["SOURCE_SHA"]
+          PY
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - name: Original settlement bus with final six-test fixture
+        run: |
+          python - <<'PY'
+          """在同一最终fixture上回放真实base与恢复后的实现；不改产品或断言。"""
+          import json
+          import os
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          w = Path.cwd()
+          base = os.environ['BASE_SHA']
+          path = w / 'src/events/settlement-bus.ts'
+          fixture = w / 'tests/settlement-event-fields.test.ts'
+          fixed, final = path.read_bytes(), fixture.read_bytes()
+          git = lambda *args: subprocess.check_output(['git',*args],text=True).strip()
+          blobs = {name:git('rev-parse',os.environ['SOURCE_SHA']+':'+name) for name in [
+              'README.md','src/events/settlement-bus.ts','tests/settlement-event-fields.test.ts']}
+          assert git('hash-object',str(path))==blobs['src/events/settlement-bus.ts']
+          assert git('hash-object',str(fixture))==blobs['tests/settlement-event-fields.test.ts']
+          subprocess.run(['git','fetch','origin',base,'--depth=1'],check=True)
+          (w / 'reports').mkdir(exist_ok=True)
+          def execute(label):
+              report = w / ('reports/bus-fields-'+label+'.xml')
+              q = subprocess.run(['bun','test',str(fixture),'--reporter=junit','--reporter-outfile='+str(report)],capture_output=True,text=True)
+              output = q.stdout+q.stderr
+              print(output,end='')
+              cases = list(ET.parse(report).iter('testcase'))
+              failed = [x.attrib['name'] for x in cases if x.find('failure') is not None or x.find('error') is not None]
+              assert len(cases)==6 and all(x.find('error') is None and x.find('skipped') is None for x in cases)
+              return dict(exit=q.returncode,tests=6,passed=6-len(failed),failed=len(failed),failedNames=failed,
+                  sourceBlob=git('hash-object',str(path)),fixtureBlob=git('hash-object',str(fixture)))
+          try:
+              path.write_bytes(subprocess.check_output(['git','show',base+':src/events/settlement-bus.ts']))
+              original = execute('original')
+              assert original['exit']==1 and original['passed']==3 and original['failed']==3
+              assert original['failedNames']==['typed prototype getters deliver their declared settlement fields', 'nonenumerable own settlement fields remain valid input', 'an inherited changing getter is read once before validation and delivery']
+              assert original['sourceBlob']==git('rev-parse',base+':src/events/settlement-bus.ts') and fixture.read_bytes()==final
+              print('HONO_BUS_FIELDS_ORIGINAL '+json.dumps(original),flush=True)
+          finally:
+              path.write_bytes(fixed)
+          restored = execute('restored')
+          assert restored['exit']==0 and restored['passed']==6 and restored['failed']==0
+          assert restored['sourceBlob']==blobs['src/events/settlement-bus.ts'] and fixture.read_bytes()==final
+          assert subprocess.run(['git','diff','--exit-code','--','src/events/settlement-bus.ts','tests/settlement-event-fields.test.ts']).returncode==0
+          print('HONO_BUS_FIELDS_FIXED_REPLAY '+json.dumps(restored),flush=True)
+          PY
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - name: Summarize exact-source coverage results
+        run: |
+          python - <<'PY'
+          """完整803包含四个新增用例；不把原版、恢复或安装入口回放加入总数。"""
+          import json
+          import os
+          import re
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          w = Path.cwd()
+          git = lambda *args: subprocess.check_output(['git',*args],text=True).strip()
+          source, base = os.environ['SOURCE_SHA'], os.environ['BASE_SHA']
+          blobs = {path:git('rev-parse',source+':'+path) for path in [
+              'README.md','src/events/settlement-bus.ts','tests/settlement-event-fields.test.ts']}
+          assert git('rev-parse','HEAD')==source and all(git('hash-object',path)==blob for path,blob in blobs.items())
+          manifests = {path:git('hash-object',path) for path in ['package.json','package-lock.json']}
+          assert all(blob==git('rev-parse',base+':'+path) for path,blob in manifests.items())
+          cases = list(ET.parse(w / 'reports/junit.xml').iter('testcase'))
+          assert len(cases)==803 and all(x.find(tag) is None for x in cases for tag in ['failure','error','skipped'])
+          methods = re.findall(r'test\("([^"\n]+)"',(w / 'tests/settlement-event-fields.test.ts').read_text())
+          assert len(methods)==len(set(methods))==6 and set(methods)<={x.attrib['name'] for x in cases}
+          blocks = [x for x in (w / 'coverage/lcov.info').read_text().split('end_of_record') if re.search(r'(?m)^SF:(?:.*/)?src/events/settlement-bus\.ts$',x)]
+          assert len(blocks)==1
+          coverage = {key:int(re.search(r'(?m)^'+key+r':(\d+)$',blocks[0])[1]) for key in ['LF','LH','FNF','FNH']}
+          assert 0<coverage['LH']<=coverage['LF'] and 0<coverage['FNH']<=coverage['FNF']
+          result = dict(source=source,base=base,sourceBlobs=blobs,manifestBlobs=manifests,tests=803,passed=803,failed=0,skipped=0,
+              newTestsExecuted=methods,settlementBusCoverage=coverage,defaultTestTimeoutPreserved=True,
+              node=subprocess.check_output(['node','--version'],text=True).strip(),bun=subprocess.check_output(['bun','--version'],text=True).strip(),
+              realPaymentOrRPCClaimed=False)
+          (w / 'reports/bus-fields-fixed.json').write_text(json.dumps(result,indent=2)+'\n')
+          print('HONO_BUS_FIELDS_FIXED '+json.dumps(result),flush=True)
+          PY
+      - run: npm run build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        run: bun dist/acceptance-report.js > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed settlement bus package and exact source boundary
+        run: |
+          python - <<'PY'
+          """复用官方全新consumer，核验实际包字节，并通过安装公开入口执行原四个断言。"""
+          import base64
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tarfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          w = Path.cwd()
+          consumer = Path(os.environ['RUNNER_TEMP']) / 'package-smoke'
+          package = consumer / 'node_modules/kite-x402-hono'
+          version = json.loads((w / 'package.json').read_text())['version']
+          archive = w / ('kite-x402-hono-'+version+'.tgz')
+          integrity = 'sha512-'+base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+          lock = json.loads((consumer / 'package-lock.json').read_text())
+          assert lock['packages']['node_modules/kite-x402-hono']['integrity']==integrity
+          bindings = {}
+          with tarfile.open(archive) as tf:
+              for member in tf.getmembers():
+                  if not member.isfile():
+                      continue
+                  assert member.name.startswith('package/') and '..' not in Path(member.name).parts
+                  relative = member.name.removeprefix('package/')
+                  content = tf.extractfile(member).read()
+                  assert (package / relative).read_bytes()==content,'installed package differs: '+relative
+                  if relative.startswith('dist/') or relative=='README.md':
+                      assert (w / relative).read_bytes()==content,'built source differs: '+relative
+                  bindings[relative] = hashlib.sha256(content).hexdigest()
+          assert all(name in bindings for name in ['dist/index.js','dist/events/settlement-bus.js','dist/events/settlement-bus.d.ts','README.md','package.json'])
+          def audit(path):
+              q = subprocess.run(['npm','audit','--omit=dev','--audit-level=high','--json'],cwd=path,capture_output=True,text=True)
+              assert q.returncode==0,q.stderr[-1000:]
+              data = json.loads(q.stdout)['metadata']['vulnerabilities']
+              assert data['total']==0,data
+              return data
+          root_audit, consumer_audit = audit(w), audit(consumer)
+          area = consumer / '.bus-fields-public-entry'
+          area.mkdir()
+          original_fixture = (w / 'tests/settlement-event-fields.test.ts').read_text()
+          adapted_fixture = original_fixture.replace('from "../src/events/settlement-bus.js"','from "kite-x402-hono"')
+          assert adapted_fixture!=original_fixture and adapted_fixture.replace('from "kite-x402-hono"','from "../src/events/settlement-bus.js"')==original_fixture
+          (area / 'settlement-event-fields.test.ts').write_text(adapted_fixture)
+          guard = 'globalThis.fetch = () => { throw new Error(\"Network prohibited in settlement event package tests\"); };\n'
+          (area / 'network-guard.mjs').write_text(guard)
+          junit = area / 'junit.xml'
+          q = subprocess.run(['bun','test',str(area / 'settlement-event-fields.test.ts'),'--preload',str(area / 'network-guard.mjs'),'--reporter=junit','--reporter-outfile='+str(junit)],cwd=consumer,capture_output=True,text=True)
+          print(q.stdout+q.stderr,end='')
+          assert q.returncode==0
+          cases = list(ET.parse(junit).iter('testcase'))
+          assert len(cases)==6 and all(x.find(tag) is None for x in cases for tag in ['failure','error','skipped'])
+          resolve = subprocess.check_output(['bun','-e','console.log(import.meta.resolve("kite-x402-hono"));'],cwd=consumer,text=True).strip()
+          assert '/package-smoke/node_modules/kite-x402-hono/dist/index.js' in resolve
+          assert hashlib.sha256((area / 'settlement-event-fields.test.ts').read_bytes()).hexdigest()==hashlib.sha256(adapted_fixture.encode()).hexdigest()
+          source = os.environ['SOURCE_SHA']
+          assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()==source
+          report = dict(source=source,archive=archive.name,integrity=integrity,sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+              packageFiles=len(bindings),fileBindings=bindings,allInstalledFilesMatchTarball=True,distAndReadmeMatchBuild=True,
+              rootProductionAudit=root_audit,consumerProductionAudit=consumer_audit,consumerLockSHA256=hashlib.sha256((consumer / 'package-lock.json').read_bytes()).hexdigest(),
+              installedTests=6,installedTestNames=[x.attrib['name'] for x in cases],actualPackageEntry=resolve,
+              importAdapter=dict(assertionBodiesChanged=False,helperRuntimeChanged=False,fixtureChanges='one public import only',helperChanges='no helper file needed'),
+              defaultTimeoutPreserved=True,allNetworkingProhibited=True,realWalletSigningRPCOrPayment=False)
+          (w / 'reports/bus-fields-package.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('HONO_BUS_FIELDS_PACKAGE '+json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
