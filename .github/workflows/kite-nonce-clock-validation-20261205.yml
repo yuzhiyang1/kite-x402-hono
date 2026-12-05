@@ -1,0 +1,172 @@
+name: Exact nonce clock candidate validation
+on:
+  push:
+    branches: [codex/validate-hono-nonce-clock-20261205]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE_SHA: f5918b0c1c7d9db13dd364beba0c8c1e109b56b7
+      BASE_SHA: 59b4666f88ec654bbc962570e6a5973355e0714d
+      SOURCE_BLOBS: '{"README.md": "cfd305042b036e11860ca5869eff8c1a52b6b1db", "src/nonce-guard.ts": "45ce97bad82e39a8109b522324e009b8b06c8565", "tests/nonce-guard-clock-payment.test.ts": "36416302dade6e5fc018228f5da26d2528577f04", "tests/nonce-guard-clock-rollback.test.ts": "6cff4b04fbe1323b75fa6ee4d7e0426ed6b5f214"}'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: f5918b0c1c7d9db13dd364beba0c8c1e109b56b7
+      - name: Verify exact candidate source
+        run: test "$(git rev-parse HEAD)" = "f5918b0c1c7d9db13dd364beba0c8c1e109b56b7"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - name: Original nonce with final regression fixtures
+        run: |
+          python - <<'PY'
+          """在精确源码上回放原nonce实现，finally恢复，原失败与后续完整套件分开计数。"""
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          w = Path.cwd()
+          source = os.environ['SOURCE_SHA']
+          base = os.environ['BASE_SHA']
+          expected = json.loads(os.environ['SOURCE_BLOBS'])
+          assert subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode().strip() == source
+          actual = lambda path: subprocess.check_output(['git', 'hash-object', path]).decode().strip()
+          assert {path: actual(path) for path in expected} == expected
+          assert subprocess.check_output(['bun', '--version']).decode().strip() == '1.4.2'
+          subprocess.run(['git', 'fetch', 'origin', base], check=True)
+          path = w / 'src/nonce-guard.ts'
+          fixed = path.read_bytes()
+          original = subprocess.check_output(['git', 'show', base + ':src/nonce-guard.ts'])
+          original_blob = subprocess.check_output(['git', 'rev-parse', base + ':src/nonce-guard.ts']).decode().strip()
+          fixtures = ['tests/nonce-guard-clock-payment.test.ts', 'tests/nonce-guard-clock-rollback.test.ts']
+          try:
+              path.write_bytes(original)
+              assert actual('src/nonce-guard.ts') == original_blob
+              q = subprocess.run(['bun', 'test', *fixtures], capture_output=True, env=dict(os.environ, NO_COLOR='1'))
+          finally:
+              path.write_bytes(fixed)
+          output = (q.stdout + q.stderr).decode('utf-8', 'replace')
+          print(output, flush=True)
+          assert q.returncode == 1
+          assert re.search(r'\b3 pass\b', output) and re.search(r'\b7 fail\b', output)
+          failed = sorted(set(re.findall(r'^\(fail\) (.+?)(?: \[[\d.]+ms\])?$', output, re.M)))
+          assert len(failed) == 7 and any('clock rollback before settlement' in name for name in failed)
+          calls = {event: len(re.findall(r'^[+ ]+"' + event + r'",?$', output, re.M)) for event in ['verify', 'upstream', 'settle']}
+          assert set(calls.values()) == {2}, '原版真实app模拟没有呈现两次调用，不能只凭预期失败计数通过'
+          assert re.search(r'^\+\s+"status": 200,?$', output, re.M)
+          assert {path: actual(path) for path in expected} == expected
+          report = {'source': source, 'base': base, 'originalSourceBlob': original_blob,
+                    'fixtureBlobs': {p: actual(p) for p in fixtures}, 'sourceRestored': True,
+                    'tests': 10, 'passed': 3, 'failed': 7, 'failedNames': failed,
+                    'paymentSimulationCalls': calls, 'realPaymentOrRPCClaimed': False}
+          (w / 'reports').mkdir(exist_ok=True)
+          (w / 'reports/nonce-clock-original.json').write_text(json.dumps(report, indent=2) + '\n')
+          print('HONO_NONCE_CLOCK_ORIGINAL ' + json.dumps(report), flush=True)
+          PY
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - name: Summarize exact-source coverage results
+        run: |
+          python - <<'PY'
+          """读取实际JUnit及lcov结果，核对全部725项及新增十项都在完整套件执行。"""
+          import json
+          import os
+          import re
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          w = Path.cwd()
+          source, base = os.environ['SOURCE_SHA'], os.environ['BASE_SHA']
+          blobs = json.loads(os.environ['SOURCE_BLOBS'])
+          assert subprocess.check_output(['git', 'rev-parse', 'HEAD']).decode().strip() == source
+          actual = lambda p: subprocess.check_output(['git', 'hash-object', p]).decode().strip()
+          assert {p: actual(p) for p in blobs} == blobs
+          manifest = {p: actual(p) for p in ['package.json', 'package-lock.json']}
+          assert all(blob == subprocess.check_output(['git', 'rev-parse', base + ':' + p]).decode().strip() for p, blob in manifest.items())
+          cases = list(ET.parse(w / 'reports/junit.xml').iter('testcase'))
+          assert len(cases) == 725 and not any(list(case) for case in cases if any(child.tag in {'failure', 'error', 'skipped'} for child in case))
+          new = []
+          for file in ['tests/nonce-guard-clock-payment.test.ts', 'tests/nonce-guard-clock-rollback.test.ts']:
+              new += re.findall(r'test\("([^"\n]+)"', (w / file).read_text())
+          assert len(new) == 10 and all(name in {case.attrib['name'] for case in cases} for name in new)
+          lcov = (w / 'coverage/lcov.info').read_text()
+          blocks = [block for block in lcov.split('end_of_record') if re.search(r'(?m)^SF:(?:.*/)?src/nonce-guard\.ts$', block)]
+          assert len(blocks) == 1
+          coverage = {key: int(re.search(r'(?m)^' + key + r':(\d+)$', blocks[0])[1]) for key in ['LF', 'LH', 'FNF', 'FNH']}
+          assert coverage['LF'] > 0 and coverage['LF'] == coverage['LH'] and coverage['FNF'] == coverage['FNH']
+          report = {'source': source, 'base': base, 'sourceBlobs': blobs, 'manifestBlobs': manifest,
+                    'node': subprocess.check_output(['node', '--version']).decode().strip(),
+                    'bun': subprocess.check_output(['bun', '--version']).decode().strip(),
+                    'tests': 725, 'passed': 725, 'failed': 0, 'skipped': 0, 'newTestsExecuted': new,
+                    'nonceCoverage': coverage, 'defaultTestTimeoutPreserved': True,
+                    'auditPassedClaimed': False, 'wholeCanonicalGatePassedClaimed': False,
+                    'realPaymentOrRPCClaimed': False}
+          (w / 'reports/nonce-clock-fixed.json').write_text(json.dumps(report, indent=2) + '\n')
+          print('HONO_NONCE_CLOCK_FIXED ' + json.dumps(report), flush=True)
+          PY
+      - run: npm run build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        run: bun dist/acceptance-report.js > reports/acceptance-summary.md
+      - id: canonical_audit
+        run: npm audit --omit=dev --audit-level=high
+      - name: Record audit failure without waiving the gate
+        if: ${{ failure() && steps.canonical_audit.outcome == 'failure' }}
+        run: |
+          python - <<'PY'
+          """严格原审计已经失败后，只记录真实审计JSON，不改变job失败结论。"""
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          q = subprocess.run(['npm', 'audit', '--omit=dev', '--audit-level=high', '--json'], capture_output=True)
+          assert q.returncode == 1
+          audit = json.loads(q.stdout)
+          assert audit['metadata']['vulnerabilities']['high'] == 2
+          Path('reports/nonce-clock-audit.json').write_bytes(q.stdout)
+          report = {'source': os.environ['SOURCE_SHA'], 'commandExit': q.returncode,
+                    'vulnerabilities': audit['metadata']['vulnerabilities'],
+                    'wholeCanonicalGatePassedClaimed': False, 'baselineFindingsRemediated': False}
+          print('HONO_NONCE_CLOCK_AUDIT ' + json.dumps(report), flush=True)
+          PY
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
