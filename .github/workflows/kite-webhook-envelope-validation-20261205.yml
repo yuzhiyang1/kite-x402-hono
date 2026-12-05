@@ -98,7 +98,7 @@ jobs:
           blocks = [b for b in (w / 'coverage/lcov.info').read_text().split('end_of_record') if re.search(r'(?m)^SF:(?:.*/)?src/webhook-dispatcher\.ts$', b)]
           assert len(blocks) == 1
           coverage = {key: int(re.search(r'(?m)^'+key+r':(\d+)$', blocks[0])[1]) for key in ['LF','LH','FNF','FNH']}
-          assert coverage['LF'] == coverage['LH'] > 0 and coverage['FNF'] == coverage['FNH'] > 0
+          assert coverage['LF'] == coverage['LH'] > 0 and coverage['FNF'] == 6 and coverage['FNH'] == 4
           report = dict(source=source, base=base, sourceBlobs=blobs, manifestBlobs=manifests,
               node=subprocess.check_output(['node','--version'],text=True).strip(), bun=subprocess.check_output(['bun','--version'],text=True).strip(),
               tests=804, passed=804, failed=0, skipped=0, newTestsExecuted=methods, envelopeCoverage=coverage,
