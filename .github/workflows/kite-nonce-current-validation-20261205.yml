@@ -276,7 +276,7 @@ jobs:
           root_lock = json.loads((root / 'package-lock.json').read_text(encoding='utf-8'))
           assert all(root_lock['packages']['node_modules/'+name]['version'] == version for name,version in root_versions.items())
           assert root_versions == {'viem':'2.56.8','ox':'0.14.45','ws':'8.23.0'}
-          assert git('diff','--name-only') == 'package-lock.json'
+          assert not git('diff','--name-only')
           assert {p:git('hash-object','--path='+p,p) for p in inputs['codeBlobs']} == inputs['codeBlobs']
           report = dict(inputs=inputs, codeSource=source, sourceTests=807, sourceFailed=0, sourceSkipped=0,
               nonceCoverage=coverage, packageNonce=dict(tests=10,passed=10,failed=0,skipped=0,methodNames=adapter['expectedNames']),
