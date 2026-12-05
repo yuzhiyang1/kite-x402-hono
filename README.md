@@ -181,6 +181,15 @@ Compatibility notes:
 
 Active nonce reservations remain held until their request finishes or settlement begins. The legacy `inFlightTtlMs` option is retained but does not evict active work. The middleware uses owner-bound reservations so an old request cannot release a replacement. Consumed retention remains process-local and time-limited; persistent or multi-process coordination belongs to the application.
 
+The nonce guard clamps valid clock observations across reads and writes. A
+backward wall-clock correction before settlement cannot start consumed retention
+before a time the guard already observed, or revive an observed expired state.
+`clear()` removes records while retaining this clock baseline. Exact-deadline
+expiry, owner isolation, and finite fractional/negative test clocks remain
+supported. This is conservative wall-clock handling, not a trusted elapsed-time
+source: forward jumps can still expire retention, and the guard neither replaces
+on-chain nonce checks nor guarantees exactly-once upstream execution.
+
 Reaching `maxEntries` reclaims lapsed records before the guard acts on the count,
 so a settled nonce is recorded rather than dropped, and a payment whose only
 obstacle is an unreclaimed slot is admitted. Expired records are swept at most once
