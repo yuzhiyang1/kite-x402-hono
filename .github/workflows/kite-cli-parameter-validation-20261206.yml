@@ -1,0 +1,226 @@
+name: Exact CLI parameter case validation
+on:
+  push:
+    branches: [codex/validate-hono-cli-parameter-cases-20261206]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE_SHA: db4d4bdce0fbae4b6facc30d2434fc038b7d2e93
+      BASE_SHA: 4b734c841374d08cd9c74180177c64442b2ee303
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: db4d4bdce0fbae4b6facc30d2434fc038b7d2e93
+      - name: Verify exact source commit
+        run: |
+          python - <<'PY'
+          import os,subprocess
+          assert subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip() == os.environ["SOURCE_SHA"]
+          PY
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - name: Compare original and parameterized CLI fixtures
+        run: |
+          python - <<'PY'
+          """Linux原聚合用例是通过控制；Windows旧失败另存，不伪造跨平台反例。"""
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          w=Path.cwd();source=os.environ['SOURCE_SHA'];base=os.environ['BASE_SHA']
+          git=lambda *a:subprocess.check_output(['git',*a],text=True).strip()
+          assert git('rev-parse','HEAD')==source
+          subprocess.run(['git','fetch','origin',base,'--depth=1'],check=True)
+          path=w/'tests/cli-mode-loading.test.ts';final=path.read_bytes()
+          original=subprocess.check_output(['git','show',base+':tests/cli-mode-loading.test.ts'])
+          old=original.decode();new=final.decode()
+          title='CLI rejects bad methods, files and ambiguous options without HTTP or sensitive errors'
+          def expression(s,marker,ending):
+              a=s.index(marker)+len(marker);b=s.index(ending,a)+len(ending)-1
+              return s[a:b]
+          old_expression=expression(old,'    const variants = ','\n    ];')
+          new_expression=expression(new,'const invalidChallengeVariants = ','\n];')
+          normalize=lambda s:re.sub(r'\s+','',s)
+          assert normalize(old_expression)==normalize(new_expression)
+          def run_helper(s):return s[s.index('async function run('):s.index('\ntest(',s.index('async function run('))]
+          assert run_helper(old)==run_helper(new) and 'setTimeout(() => child.kill(), 4000)' in new
+          def assertions(s,start):
+              a=s.index('const result = await run([',start);end='expect(result.stderr).toBe("");'
+              b=s.index(end,a)+len(end)
+              return normalize(s[a:b])
+          assert assertions(old,old.index('test("'+title))==assertions(new,new.index('const invalidChallengeVariants'))
+          assert not git('diff',base,source,'--','src','package.json','package-lock.json')
+          (w/'reports').mkdir(exist_ok=True)
+          def execute(label,pattern):
+              xml=w/('reports/cli-parameters-'+label+'.xml')
+              q=subprocess.run(['bun','test',str(path),'--test-name-pattern',pattern,'--reporter=junit','--reporter-outfile='+str(xml)],capture_output=True,text=True)
+              print(q.stdout+q.stderr,end='')
+              cases=[x for x in ET.parse(xml).iter('testcase') if x.find('skipped') is None]
+              assert all(x.find('error') is None for x in cases)
+              return dict(exit=q.returncode,tests=len(cases),passed=sum(x.find('failure') is None for x in cases),failed=sum(x.find('failure') is not None for x in cases),names=[x.attrib['name'] for x in cases])
+          try:
+              path.write_bytes(original)
+              old_result=execute('original','^'+title+'$')
+              assert old_result['exit']==0 and old_result['tests']==old_result['passed']==1 and old_result['failed']==0
+          finally:path.write_bytes(final)
+          fixed=execute('restored','^CLI rejects invalid challenge argument case')
+          names=['CLI rejects invalid challenge argument case '+str(i)+' without HTTP or sensitive errors' for i in range(1,13)]
+          assert fixed['exit']==0 and fixed['tests']==fixed['passed']==12 and fixed['failed']==0 and set(fixed['names'])==set(names)
+          assert path.read_bytes()==final and not git('diff','--name-only')
+          report=dict(source=source,base=base,originalTestBlob=git('rev-parse',base+':tests/cli-mode-loading.test.ts'),finalTestBlob=git('hash-object',str(path)),originalLinux=old_result,restored=fixed,variantExpressionPreserved=True,variantExpressionSHA256=hashlib.sha256(normalize(new_expression).encode()).hexdigest(),runHelperUnchanged=True,errorAssertionsUnchanged=True,childDeadlineMs=4000,defaultCaseDeadlineMs=5000,oldAggregateDeadlineClaimedUnchanged=False,productionAndManifestsUnchanged=True,newBehaviorCases=0,sourceRestored=True,realPaymentOrRPCClaimed=False)
+          (w/'reports/cli-parameters-comparison.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('HONO_CLI_PARAMETERS_COMPARISON '+json.dumps(report),flush=True)
+          PY
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - name: Summarize exact-source coverage results
+        run: |
+          python - <<'PY'
+          """808是797-1+12个报告结果，不等于新增11种行为。"""
+          import json
+          import os
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          w=Path.cwd();source=os.environ['SOURCE_SHA'];base=os.environ['BASE_SHA']
+          git=lambda *a:subprocess.check_output(['git',*a],text=True).strip()
+          assert git('rev-parse','HEAD')==source and not git('diff','--name-only')
+          paths=['README.md','tests/cli-mode-loading.test.ts']
+          blobs={p:git('rev-parse',source+':'+p) for p in paths}
+          assert all(git('hash-object',p)==b for p,b in blobs.items())
+          assert set(git('diff','--name-only',base,source).splitlines())==set(paths)
+          assert not git('diff',base,source,'--','src','package.json','package-lock.json')
+          cases=list(ET.parse(w/'reports/junit.xml').iter('testcase'))
+          assert len(cases)==808 and all(x.find(tag) is None for x in cases for tag in ['failure','error','skipped'])
+          names=['CLI rejects invalid challenge argument case '+str(i)+' without HTTP or sensitive errors' for i in range(1,13)]
+          assert set(names)<={x.attrib['name'] for x in cases}
+          assert not any(x.attrib['name']=='CLI rejects bad methods, files and ambiguous options without HTTP or sensitive errors' for x in cases)
+          report=dict(source=source,base=base,sourceBlobs=blobs,manifestBlobs={p:git('rev-parse',source+':'+p) for p in ['package.json','package-lock.json']},tests=808,passed=808,failed=0,skipped=0,parameterCaseNames=names,originalSuiteTests=797,reportedResultDelta=11,newBehaviorCases=0,sourceAndManifestsUnchanged=True,defaultTestTimeoutPreserved=True,node=subprocess.check_output(['node','--version'],text=True).strip(),bun=subprocess.check_output(['bun','--version'],text=True).strip(),realPaymentOrRPCClaimed=False)
+          (w/'reports/cli-parameters-fixed.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('HONO_CLI_PARAMETERS_FIXED '+json.dumps(report),flush=True)
+          PY
+      - run: npm run build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        run: bun dist/acceptance-report.js > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed CLI parameter cases and exact source boundary
+        run: |
+          python - <<'PY'
+          """对实际安装CLI执行同12组无效参数和有效上下文控制，单列于808源码测试。"""
+          import base64
+          import hashlib
+          import http.server
+          import json
+          import os
+          import shutil
+          import subprocess
+          import tarfile
+          import threading
+          from pathlib import Path
+          w=Path.cwd();consumer=Path(os.environ['RUNNER_TEMP'])/'package-smoke'
+          package=consumer/'node_modules/kite-x402-hono'
+          archive=w/('kite-x402-hono-'+json.loads((w/'package.json').read_text())['version']+'.tgz')
+          lock=json.loads((consumer/'package-lock.json').read_text())
+          integrity='sha512-'+base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+          assert lock['packages']['node_modules/kite-x402-hono']['integrity']==integrity
+          bindings={}
+          with tarfile.open(archive) as tf:
+              for m in tf.getmembers():
+                  if m.isdir():continue
+                  assert m.isfile() and m.name.startswith('package/') and '..' not in Path(m.name).parts
+                  name=m.name.removeprefix('package/');data=tf.extractfile(m).read()
+                  assert (package/name).read_bytes()==data
+                  if name.startswith('dist/') or name=='README.md':assert (w/name).read_bytes()==data
+                  bindings[name]=hashlib.sha256(data).hexdigest()
+          assert len(bindings)==122 and 'dist/cli.js' in bindings
+          def audit(path):
+              q=subprocess.run(['npm','audit','--omit=dev','--audit-level=high','--json'],cwd=path,capture_output=True,text=True)
+              assert q.returncode==0
+              result=json.loads(q.stdout)['metadata']['vulnerabilities'];assert result['total']==0
+              return result
+          root_audit,consumer_audit=audit(w),audit(consumer)
+          text=(w/'tests/cli-mode-loading.test.ts').read_text()
+          a=text.index('const invalidChallengeVariants = ')+len('const invalidChallengeVariants = ')
+          b=text.index('\n];',a)+len('\n]')
+          # 这里仅求值已与实际base逐字规范化比对的原始数组表达式，不执行测试或更改输入。
+          variants=json.loads(subprocess.check_output(['bun','-e','console.log(JSON.stringify('+text[a:b]+'));'],text=True))
+          assert len(variants)==12 and all(isinstance(v,list) and all(isinstance(x,str) for x in v) for v in variants)
+          area=consumer/'.cli-parameter-cases';area.mkdir()
+          (area/'SECRET-invalid.json').write_text('SECRET invalid')
+          (area/'SECRET-big.json').write_text('"'+'中'*6000+'"',encoding='utf-8')
+          (area/'SECRET-utf8.json').write_bytes(bytes([34,255,34]))
+          guard=area/'local-network.mjs'
+          guard.write_text('const realFetch=globalThis.fetch; globalThis.fetch=(input,init)=>{ const u=new URL(input instanceof Request?input.url:String(input)); if(!["127.0.0.1","localhost","[::1]"].includes(u.hostname)) throw new Error("Nonlocal validation request denied"); return realFetch(input,init); };\n')
+          state={'calls':0}
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  state['calls']+=1;self.send_response(500);self.send_header('Content-Length','0');self.end_headers()
+              do_POST=do_GET
+              def log_message(self,*args):pass
+          server=http.server.HTTPServer(('127.0.0.1',0),Handler)
+          thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+          bun=shutil.which('bun');assert bun
+          pay_to='0x1234567890123456789012345678901234567890'
+          assert 'export const PAY_TO = "'+pay_to+'";' in (w/'tests/helpers.ts').read_text()
+          base_args=['--check-challenge','http://127.0.0.1:'+str(server.server_port)+'/v1/test','--network','testnet','--amount','1000000000000000','--pay-to',pay_to]
+          env={'PAY_TO':pay_to,'UPSTREAM_URL':'http://localhost:8081','KITE_NETWORK':'testnet'}
+          def invoke(extra):
+              return subprocess.run([bun,'--no-env-file','--preload',str(guard),str(package/'dist/cli.js'),*base_args,*extra,'--json'],cwd=area,env=env,capture_output=True,text=True,timeout=4)
+          results=[]
+          try:
+              valid=invoke([])
+              assert valid.returncode==1 and json.loads(valid.stdout)['ok'] is False and state['calls']==1
+              state['calls']=0
+              for index,extra in enumerate(variants,1):
+                  q=invoke(extra)
+                  assert q.returncode==1 and json.loads(q.stdout)['ok'] is False and q.stderr=='' and 'SECRET' not in q.stdout+q.stderr and state['calls']==0
+                  results.append(dict(case=index,exit=1,diagnosticOK=False,stderrEmpty=True,fixtureMarkerAbsent=True,httpCalls=0))
+          finally:
+              server.shutdown();server.server_close();thread.join()
+          report=dict(source=os.environ['SOURCE_SHA'],archive=archive.name,sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),integrity=integrity,packageFiles=len(bindings),fileBindings=bindings,allInstalledFilesMatchTarball=True,distAndReadmeMatchBuild=True,rootProductionAudit=root_audit,consumerProductionAudit=consumer_audit,installedInvalidCases=12,installedCaseResults=results,validContextHTTPControl=1,childDeadlineMs=4000,onlyLocalhostHTTPAllowed=True,sourceBehaviorCasesAdded=0,actualInstalledCLI=(package/'dist/cli.js').as_uri(),sourceFixturesCopiedIntoPackage=False,realWalletSigningRPCOrPayment=False)
+          (w/'reports/cli-parameters-package.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('HONO_CLI_PARAMETERS_PACKAGE '+json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
