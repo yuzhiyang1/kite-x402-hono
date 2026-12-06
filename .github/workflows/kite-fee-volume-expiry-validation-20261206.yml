@@ -1,0 +1,226 @@
+name: Exact fee volume expiry validation
+on:
+  push:
+    branches: [codex/validate-hono-fee-expiry-20261206]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE_SHA: c9e57300cac89d8a35f4fd344979857260e2ae68
+      BASE_SHA: 4b734c841374d08cd9c74180177c64442b2ee303
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: c9e57300cac89d8a35f4fd344979857260e2ae68
+      - name: Verify exact source commit
+        run: |
+          python - <<'PY'
+          import os,subprocess
+          assert subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip() == os.environ["SOURCE_SHA"]
+          PY
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - name: Original fee scheduler with final public controls and benchmark
+        run: |
+          python - <<'PY'
+          """相同最终公开夹具在真实原版/恢复上均过，基准仅更换实际源模块内容。"""
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tempfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          w=Path.cwd()
+          source,base=os.environ['SOURCE_SHA'],os.environ['BASE_SHA']
+          module=Path('src/tiered-fee-scheduler.ts')
+          fixture=Path('tests/fee-volume-expiry-order.test.ts')
+          saved=module.read_bytes()
+          fixture_bytes=fixture.read_bytes()
+          def git(*args):return subprocess.check_output(['git',*args],text=True).strip()
+          assert git('rev-parse','HEAD')==source
+          subprocess.run(['git','fetch','origin',base,'--depth=1'],check=True)
+          with tempfile.TemporaryDirectory(prefix='hono-fee-expiry-') as directory:
+              area=Path(directory)
+              driver=area/'benchmark.ts'
+              driver.write_text('// 两版只替换真实模块路径；公开API、固定存活数据及写入次数完全一致，耗时不作为测试阈值。\nconst modulePath = Bun.argv[2];\nif (!modulePath) throw new Error("Supply the actual scheduler module path");\nconst { TieredFeeScheduler } = await import(modulePath);\nconst originalNow = Date.now;\nDate.now = () => 1_000_000;\ntry {\n  for (const retained of [512, 8192]) {\n    const samples: number[] = [];\n    for (let sample = 0; sample < 3; sample++) {\n      const scheduler = new TieredFeeScheduler({ epochTtlMs: 3_600_000 });\n      for (let i = 0; i < retained; i++) scheduler.recordPayment(`client-${i}`, 1n);\n      const start = performance.now();\n      for (let i = 0; i < 1000; i++) scheduler.recordPayment("client-0", 1n);\n      const nanos = Math.round((performance.now() - start) * 1_000_000);\n      const result = scheduler.getClientRecord("CLIENT-0");\n      if (result?.cumulativeVolumeAtomic !== 1001n || result.txCount !== 1001 || nanos <= 0) {\n        throw new Error("Benchmark did not execute the expected real public operations");\n      }\n      samples.push(nanos);\n    }\n    console.log(JSON.stringify({ retained, writes: 1000, samples, medianNs: [...samples].sort((a,b)=>a-b)[1] }));\n  }\n} finally {\n  Date.now = originalNow;\n}\n')
+              def check(label):
+                  junit=area/(label+'.xml')
+                  q=subprocess.run(['bun','test',str(fixture),'--reporter=junit','--reporter-outfile='+str(junit)],capture_output=True,text=True)
+                  print(q.stdout+q.stderr,end='')
+                  cases=list(ET.parse(junit).iter('testcase'))
+                  assert q.returncode==0 and len(cases)==8 and all(x.find(tag) is None for x in cases for tag in ['failure','error','skipped'])
+                  names=[x.attrib['name'] for x in cases]
+                  assert len(set(names))==8 and all(name.startswith('fee_order_') for name in names)
+                  result=subprocess.run(['bun','run',str(driver),str((w/module).resolve())],capture_output=True,text=True)
+                  print(result.stdout+result.stderr,end='')
+                  assert result.returncode==0
+                  measurements=[json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
+                  assert [x['retained'] for x in measurements]==[512,8192]
+                  assert all(x['writes']==1000 and len(x['samples'])==3 and sorted(x['samples'])[1]==x['medianNs']>0 for x in measurements)
+                  assert fixture.read_bytes()==fixture_bytes
+                  return dict(source=source,base=base,tests=8,passed=8,failed=0,exit=0,names=names,
+                      sourceBlob=git('hash-object',str(module)),fixtureBlob=git('hash-object',str(fixture)),
+                      sourceSHA256=hashlib.sha256(module.read_bytes()).hexdigest(),fixtureSHA256=hashlib.sha256(fixture_bytes).hexdigest(),
+                      benchmark=measurements,benchmarkIsDiagnosticOnly=True,functionalRegressionClaimed=False,modelActions=6144)
+              try:
+                  module.write_bytes(subprocess.check_output(['git','show',base+':'+str(module)]))
+                  original=check('original')
+                  assert original['sourceBlob']==git('rev-parse',base+':'+str(module))
+                  print('HONO_FEE_EXPIRY_ORIGINAL '+json.dumps(original),flush=True)
+              finally:
+                  module.write_bytes(saved)
+              restored=check('restored')
+              assert restored['sourceBlob']==git('rev-parse',source+':'+str(module))
+              assert restored['names']==original['names']
+              assert subprocess.run(['git','diff','--exit-code']).returncode==0
+              print('HONO_FEE_EXPIRY_FIXED_REPLAY '+json.dumps(restored),flush=True)
+          PY
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - name: Summarize exact-source fee volume coverage
+        run: |
+          python - <<'PY'
+          """完整805包含六个新增回归；不把原版、恢复或安装入口回放加入总数。"""
+          import json
+          import os
+          import re
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          w = Path.cwd()
+          git = lambda *args: subprocess.check_output(['git',*args],text=True).strip()
+          source, base = os.environ['SOURCE_SHA'], os.environ['BASE_SHA']
+          blobs = {path:git('rev-parse',source+':'+path) for path in [
+              'README.md','src/tiered-fee-scheduler.ts','tests/fee-volume-expiry-order.test.ts']}
+          assert git('rev-parse','HEAD')==source and all(git('hash-object',path)==blob for path,blob in blobs.items())
+          manifests = {path:git('hash-object',path) for path in ['package.json','package-lock.json']}
+          assert all(blob==git('rev-parse',base+':'+path) for path,blob in manifests.items())
+          cases = list(ET.parse(w / 'reports/junit.xml').iter('testcase'))
+          assert len(cases)==805 and all(x.find(tag) is None for x in cases for tag in ['failure','error','skipped'])
+          methods = re.findall(r'it\(\s*"([^"\n]+)"',(w / 'tests/fee-volume-expiry-order.test.ts').read_text())
+          assert len(methods)==len(set(methods))==8 and set(methods)<={x.attrib['name'] for x in cases}
+          blocks = [x for x in (w / 'coverage/lcov.info').read_text().split('end_of_record') if re.search(r'(?m)^SF:(?:.*/)?src/tiered-fee-scheduler\.ts$',x)]
+          assert len(blocks)==1
+          coverage = {key:int(re.search(r'(?m)^'+key+r':(\d+)$',blocks[0])[1]) for key in ['LF','LH','FNF','FNH']}
+          assert 0<coverage['LH']<=coverage['LF'] and 0<coverage['FNH']<=coverage['FNF']
+          result = dict(source=source,base=base,sourceBlobs=blobs,manifestBlobs=manifests,tests=805,passed=805,failed=0,skipped=0,
+              newTestsExecuted=methods,feeCoverage=coverage,defaultTestTimeoutPreserved=True,
+              node=subprocess.check_output(['node','--version'],text=True).strip(),bun=subprocess.check_output(['bun','--version'],text=True).strip(),
+              realPaymentOrRPCClaimed=False)
+          (w / 'reports/hono-fee-expiry-fixed.json').write_text(json.dumps(result,indent=2)+'\n')
+          print('HONO_FEE_EXPIRY_FIXED '+json.dumps(result),flush=True)
+          PY
+      - run: npm run build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        run: bun dist/acceptance-report.js > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed fee scheduler and exact source boundary
+        run: |
+          python - <<'PY'
+          """复用官方全新consumer，核验实际包字节，并通过安装公开入口执行原六个回归。"""
+          import base64
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tarfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          w = Path.cwd()
+          consumer = Path(os.environ['RUNNER_TEMP']) / 'package-smoke'
+          package = consumer / 'node_modules/kite-x402-hono'
+          version = json.loads((w / 'package.json').read_text())['version']
+          archive = w / ('kite-x402-hono-'+version+'.tgz')
+          integrity = 'sha512-'+base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+          lock = json.loads((consumer / 'package-lock.json').read_text())
+          assert lock['packages']['node_modules/kite-x402-hono']['integrity']==integrity
+          bindings = {}
+          with tarfile.open(archive) as tf:
+              for member in tf.getmembers():
+                  if not member.isfile():
+                      continue
+                  assert member.name.startswith('package/') and '..' not in Path(member.name).parts
+                  relative = member.name.removeprefix('package/')
+                  content = tf.extractfile(member).read()
+                  assert (package / relative).read_bytes()==content,'installed package differs: '+relative
+                  if relative.startswith('dist/') or relative=='README.md':
+                      assert (w / relative).read_bytes()==content,'built source differs: '+relative
+                  bindings[relative] = hashlib.sha256(content).hexdigest()
+          assert all(name in bindings for name in ['dist/index.js','dist/tiered-fee-scheduler.js','dist/tiered-fee-scheduler.d.ts','README.md','package.json'])
+          def audit(path):
+              q = subprocess.run(['npm','audit','--omit=dev','--audit-level=high','--json'],cwd=path,capture_output=True,text=True)
+              assert q.returncode==0,q.stderr[-1000:]
+              data = json.loads(q.stdout)['metadata']['vulnerabilities']
+              assert data['total']==0,data
+              return data
+          root_audit, consumer_audit = audit(w), audit(consumer)
+          area = consumer / '.hono-fee-expiry-public-entry'
+          area.mkdir()
+          original_fixture = (w / 'tests/fee-volume-expiry-order.test.ts').read_text()
+          adapted_fixture = original_fixture.replace('from "../src/tiered-fee-scheduler.js"','from "kite-x402-hono"')
+          assert adapted_fixture!=original_fixture and adapted_fixture.replace('from "kite-x402-hono"','from "../src/tiered-fee-scheduler.js"')==original_fixture
+          (area / 'fee-volume-expiry-order.test.ts').write_text(adapted_fixture)
+          guard = 'globalThis.fetch = () => { throw new Error(\"Network prohibited in RPC cooldown package tests\"); };\n'
+          (area / 'network-guard.mjs').write_text(guard)
+          junit = area / 'junit.xml'
+          q = subprocess.run(['bun','test',str(area / 'fee-volume-expiry-order.test.ts'),'--preload',str(area / 'network-guard.mjs'),'--reporter=junit','--reporter-outfile='+str(junit)],cwd=consumer,capture_output=True,text=True)
+          print(q.stdout+q.stderr,end='')
+          assert q.returncode==0
+          cases = list(ET.parse(junit).iter('testcase'))
+          assert len(cases)==8 and all(x.find(tag) is None for x in cases for tag in ['failure','error','skipped'])
+          resolve = subprocess.check_output(['bun','-e','console.log(import.meta.resolve("kite-x402-hono"));'],cwd=consumer,text=True).strip()
+          assert '/package-smoke/node_modules/kite-x402-hono/dist/index.js' in resolve
+          assert hashlib.sha256((area / 'fee-volume-expiry-order.test.ts').read_bytes()).hexdigest()==hashlib.sha256(adapted_fixture.encode()).hexdigest()
+          source = os.environ['SOURCE_SHA']
+          assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()==source
+          report = dict(source=source,archive=archive.name,integrity=integrity,sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+              packageFiles=len(bindings),fileBindings=bindings,allInstalledFilesMatchTarball=True,distAndReadmeMatchBuild=True,
+              rootProductionAudit=root_audit,consumerProductionAudit=consumer_audit,consumerLockSHA256=hashlib.sha256((consumer / 'package-lock.json').read_bytes()).hexdigest(),
+              installedTests=8,installedTestNames=[x.attrib['name'] for x in cases],actualPackageEntry=resolve,
+              importAdapter=dict(assertionBodiesChanged=False,helperRuntimeChanged=False,fixtureChanges='one public import only',helperChanges='no helper file needed'),
+              defaultTimeoutPreserved=True,allNetworkingProhibited=True,realWalletSigningRPCOrPayment=False)
+          (w / 'reports/hono-fee-expiry-package.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('HONO_FEE_EXPIRY_PACKAGE '+json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
