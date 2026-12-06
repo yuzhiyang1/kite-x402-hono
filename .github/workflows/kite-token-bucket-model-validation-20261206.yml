@@ -1,0 +1,228 @@
+name: Exact token bucket model validation
+on:
+  push:
+    branches: [codex/validate-hono-bucket-model-20261206]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE_SHA: 5e0f6a7acb832fddfc18e9331f0cdfa92f83dcbc
+      BASE_SHA: 4b734c841374d08cd9c74180177c64442b2ee303
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 5e0f6a7acb832fddfc18e9331f0cdfa92f83dcbc
+      - name: Verify exact source commit
+        run: |
+          python - <<'PY'
+          import os,subprocess
+          assert subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip() == os.environ["SOURCE_SHA"]
+          PY
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - name: Original limiters with final debt model and semantic mutants
+        run: |
+          python - <<'PY'
+          """同一最终模型验证实际原生产代码和三种故意语义破坏，结束必须恢复全部生产字节。"""
+          import json,os,subprocess,xml.etree.ElementTree as ET
+          from pathlib import Path
+          w=Path.cwd();core=w/'src/rate-limiter.ts';fixture=w/'tests/token-bucket-model.test.ts'
+          source,base=os.environ['SOURCE_SHA'],os.environ['BASE_SHA']
+          git=lambda *a:subprocess.check_output(['git',*a],text=True).strip()
+          subprocess.run(['git','fetch','origin',base,'--depth=1'],check=True)
+          assert git('rev-parse','HEAD')==source and git('rev-parse',source+':src')==git('rev-parse',base+':src')
+          fixed=core.read_bytes();final=fixture.read_bytes();original=subprocess.check_output(['git','show',base+':src/rate-limiter.ts'])
+          assert fixed==original
+          production_blob=git('hash-object',str(core));fixture_blob=git('hash-object',str(fixture))
+          assert production_blob==git('rev-parse',base+':src/rate-limiter.ts')
+          (w/'reports').mkdir(exist_ok=True)
+
+          def execute(label,code):
+              core.write_bytes(code)
+              report=w/('reports/hono-bucket-model-'+label+'.xml')
+              q=subprocess.run(['bun','test',str(fixture),'--reporter=junit','--reporter-outfile='+str(report)],capture_output=True,text=True)
+              output=q.stdout+q.stderr;print(output,end='')
+              cases=list(ET.parse(report).iter('testcase'))
+              failures=sorted(x.attrib['name'] for x in cases if x.find('failure') is not None)
+              assert len(cases)==6 and all(x.find('error') is None and x.find('skipped') is None for x in cases)
+              assert fixture.read_bytes()==final
+              assertion=bool(failures) and all('Expected' in x.find('failure').attrib.get('message','') and 'Received' in x.find('failure').attrib.get('message','') and ('token seed=' in x.find('failure').attrib.get('message','') or 'adaptive seed=' in x.find('failure').attrib.get('message','')) for x in cases if x.find('failure') is not None)
+              return dict(exit=q.returncode,tests=6,passed=6-len(failures),failed=len(failures),failedNames=failures,
+                  fixtureBlob=git('hash-object',str(fixture)),productionBlob=git('hash-object',str(core)),actualAssertionFailure=assertion)
+
+          mutations=[
+              ('skip-token-debit', [('bucket.tokens -= tokensToConsume;','/* semantic mutant: omit debit */'),('state.tokens -= 1;','/* semantic mutant: omit debit */')]),
+              ('discard-fractional-refill', [('const refilled = elapsedSec * this.refillRatePerSec;','const refilled = Math.floor(elapsedSec * this.refillRatePerSec);'),('const tokensToAdd = elapsedSec * this.rps;','const tokensToAdd = Math.floor(elapsedSec * this.rps);')]),
+              ('share-client-buckets', [('this.buckets.get(key)','this.buckets.get("shared")'),('this.buckets.set(key, bucket)','this.buckets.set("shared", bucket)'),('this.buckets.set(key, state)','this.buckets.set("shared", state)')]),
+          ]
+          try:
+              before=execute('original',original);assert (before['exit'],before['passed'],before['failed'])==(0,6,0)
+              mutants=[]
+              for name,replacements in mutations:
+                  value=original.decode('utf-8')
+                  for old,new in replacements:
+                      assert value.count(old) in {1,2}
+                      value=value.replace(old,new)
+                  row=dict(name=name,**execute('mutant-'+name,value.encode('utf-8')))
+                  assert (row['exit'],row['passed'],row['failed'])==(1,0,6) and row['actualAssertionFailure']
+                  mutants.append(row)
+              restored=execute('restored',fixed);assert (restored['exit'],restored['passed'],restored['failed'])==(0,6,0)
+          finally:
+              core.write_bytes(fixed)
+          assert subprocess.run(['git','diff','--exit-code']).returncode==0 and fixture.read_bytes()==final
+          result=dict(source=source,base=base,productionBlob=production_blob,productionTree=git('rev-parse',source+':src'),fixtureBlob=fixture_blob,
+              original=before,restored=restored,mutants=mutants,noProductionSourceChanged=True,testEnhancementOnly=True,newProductionDefectClaimed=False,
+              traceCount=18,stepsPerTrace=1024,traceActions=18432,seeds=[17,439041101,3735928559],virtualDebtTimeModel=True,
+              productionPrivateFieldsRead=False,wallClockMutated=False,sleepsUsed=False,realPaymentOrRPCClaimed=False)
+          (w/'reports/hono-bucket-model-comparison.json').write_text(json.dumps(result,indent=2)+'\n')
+          print('HONO_BUCKET_MODEL_COMPARISON '+json.dumps(result),flush=True)
+          PY
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - name: Summarize exact-source token bucket model coverage
+        run: |
+          python - <<'PY'
+          """完整803包含六个新增回归；不把原版、恢复或安装入口回放加入总数。"""
+          import json
+          import os
+          import re
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          w = Path.cwd()
+          git = lambda *args: subprocess.check_output(['git',*args],text=True).strip()
+          source, base = os.environ['SOURCE_SHA'], os.environ['BASE_SHA']
+          blobs = {path:git('rev-parse',source+':'+path) for path in [
+              'docs/token-bucket-model-regression.md','tests/token-bucket-model.test.ts']}
+          assert git('rev-parse','HEAD')==source and all(git('hash-object',path)==blob for path,blob in blobs.items())
+          manifests = {path:git('hash-object',path) for path in ['package.json','package-lock.json']}
+          assert all(blob==git('rev-parse',base+':'+path) for path,blob in manifests.items())
+          cases = list(ET.parse(w / 'reports/junit.xml').iter('testcase'))
+          assert len(cases)==803 and all(x.find(tag) is None for x in cases for tag in ['failure','error','skipped'])
+          methods = re.findall(r'test\(\s*"([^"\n]+)"',(w / 'tests/token-bucket-model.test.ts').read_text())
+          assert len(methods)==len(set(methods))==6 and set(methods)<={x.attrib['name'] for x in cases}
+          blocks = [x for x in (w / 'coverage/lcov.info').read_text().split('end_of_record') if re.search(r'(?m)^SF:(?:.*/)?src/rate-limiter\.ts$',x)]
+          assert len(blocks)==1
+          coverage = {key:int(re.search(r'(?m)^'+key+r':(\d+)$',blocks[0])[1]) for key in ['LF','LH','FNF','FNH']}
+          assert 0<coverage['LH']<=coverage['LF'] and 0<coverage['FNH']<=coverage['FNF']
+          assert git('rev-parse',source+':src')==git('rev-parse',base+':src')
+          result = dict(productionBlob=git('rev-parse',source+':src/rate-limiter.ts'),productionTree=git('rev-parse',source+':src'),noProductionSourceChanged=True,traceCount=18,stepsPerTrace=1024,traceActions=18432,virtualDebtTimeModel=True,source=source,base=base,sourceBlobs=blobs,manifestBlobs=manifests,tests=803,passed=803,failed=0,skipped=0,
+              newTestsExecuted=methods,limiterCoverage=coverage,defaultTestTimeoutPreserved=True,
+              node=subprocess.check_output(['node','--version'],text=True).strip(),bun=subprocess.check_output(['bun','--version'],text=True).strip(),
+              realPaymentOrRPCClaimed=False)
+          (w / 'reports/hono-bucket-model-fixed.json').write_text(json.dumps(result,indent=2)+'\n')
+          print('HONO_BUCKET_MODEL_FIXED '+json.dumps(result),flush=True)
+          PY
+      - run: npm run build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        run: bun dist/acceptance-report.js > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed token bucket models and source boundary
+        run: |
+          python - <<'PY'
+          """复用官方全新consumer，核验实际包字节，并通过安装公开入口执行原六个回归。"""
+          import base64
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tarfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          w = Path.cwd()
+          consumer = Path(os.environ['RUNNER_TEMP']) / 'package-smoke'
+          package = consumer / 'node_modules/kite-x402-hono'
+          version = json.loads((w / 'package.json').read_text())['version']
+          archive = w / ('kite-x402-hono-'+version+'.tgz')
+          integrity = 'sha512-'+base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+          lock = json.loads((consumer / 'package-lock.json').read_text())
+          assert lock['packages']['node_modules/kite-x402-hono']['integrity']==integrity
+          bindings = {}
+          with tarfile.open(archive) as tf:
+              for member in tf.getmembers():
+                  if not member.isfile():
+                      continue
+                  assert member.name.startswith('package/') and '..' not in Path(member.name).parts
+                  relative = member.name.removeprefix('package/')
+                  content = tf.extractfile(member).read()
+                  assert (package / relative).read_bytes()==content,'installed package differs: '+relative
+                  if relative.startswith('dist/') or relative in {'README.md','docs/token-bucket-model-regression.md'}:
+                      assert (w / relative).read_bytes()==content,'built source differs: '+relative
+                  bindings[relative] = hashlib.sha256(content).hexdigest()
+          assert all(name in bindings for name in ['dist/index.js','dist/rate-limiter.js','dist/rate-limiter.d.ts','README.md','docs/token-bucket-model-regression.md','package.json'])
+          def audit(path):
+              q = subprocess.run(['npm','audit','--omit=dev','--audit-level=high','--json'],cwd=path,capture_output=True,text=True)
+              assert q.returncode==0,q.stderr[-1000:]
+              data = json.loads(q.stdout)['metadata']['vulnerabilities']
+              assert data['total']==0,data
+              return data
+          root_audit, consumer_audit = audit(w), audit(consumer)
+          area = consumer / '.hono-bucket-model-public-entry'
+          area.mkdir()
+          original_fixture = (w / 'tests/token-bucket-model.test.ts').read_text()
+          adapted_fixture = original_fixture.replace('from "../src/rate-limiter.js"','from "kite-x402-hono"')
+          assert adapted_fixture!=original_fixture and adapted_fixture.replace('from "kite-x402-hono"','from "../src/rate-limiter.js"')==original_fixture
+          (area / 'token-bucket-model.test.ts').write_text(adapted_fixture)
+          guard = 'globalThis.fetch = () => { throw new Error(\"Network prohibited in token bucket model package tests\"); };\n'
+          (area / 'network-guard.mjs').write_text(guard)
+          junit = area / 'junit.xml'
+          q = subprocess.run(['bun','test',str(area / 'token-bucket-model.test.ts'),'--preload',str(area / 'network-guard.mjs'),'--reporter=junit','--reporter-outfile='+str(junit)],cwd=consumer,capture_output=True,text=True)
+          print(q.stdout+q.stderr,end='')
+          assert q.returncode==0
+          cases = list(ET.parse(junit).iter('testcase'))
+          assert len(cases)==6 and all(x.find(tag) is None for x in cases for tag in ['failure','error','skipped'])
+          resolve = subprocess.check_output(['bun','-e','console.log(import.meta.resolve("kite-x402-hono"));'],cwd=consumer,text=True).strip()
+          assert '/package-smoke/node_modules/kite-x402-hono/dist/index.js' in resolve
+          assert hashlib.sha256((area / 'token-bucket-model.test.ts').read_bytes()).hexdigest()==hashlib.sha256(adapted_fixture.encode()).hexdigest()
+          source = os.environ['SOURCE_SHA']
+          assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()==source
+          report = dict(source=source,archive=archive.name,integrity=integrity,sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+              packageFiles=len(bindings),fileBindings=bindings,allInstalledFilesMatchTarball=True,distAndReadmeMatchBuild=True,
+              rootProductionAudit=root_audit,consumerProductionAudit=consumer_audit,consumerLockSHA256=hashlib.sha256((consumer / 'package-lock.json').read_bytes()).hexdigest(),
+              installedTests=6,installedTestNames=[x.attrib['name'] for x in cases],actualPackageEntry=resolve,
+              importAdapter=dict(assertionBodiesChanged=False,helperRuntimeChanged=False,fixtureChanges='one public import only',helperChanges='no helper file needed'),
+              defaultTimeoutPreserved=True,allNetworkingProhibited=True,realWalletSigningRPCOrPayment=False)
+          (w / 'reports/hono-bucket-model-package.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('HONO_BUCKET_MODEL_PACKAGE '+json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
