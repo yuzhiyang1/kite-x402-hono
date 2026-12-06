@@ -1,0 +1,175 @@
+name: Exact proxy trust preflight validation
+on:
+  push:
+    branches: [codex/validate-hono-proxy-preflight-20261207]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE_SHA: 3d20667ea35b02acb455afb89076f99d64d9428e
+      BASE_SHA: 4b734c841374d08cd9c74180177c64442b2ee303
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 3d20667ea35b02acb455afb89076f99d64d9428e
+      - name: Verify exact source commit
+        run: |
+          python - <<'PY'
+          import os,subprocess
+          assert subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip() == os.environ["SOURCE_SHA"]
+          PY
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - name: Original preflight with final proxy trust regressions
+        run: |
+          python - <<'PY'
+          """在完全相同九项夹具上回放原版与恢复实现，不改断言或默认时限。"""
+          import hashlib,json,os,subprocess,xml.etree.ElementTree as ET
+          from pathlib import Path
+          w=Path.cwd();source=os.environ['SOURCE_SHA'];base=os.environ['BASE_SHA']
+          core=w/'src/config-preflight.ts';fixture=w/'tests/config-preflight-proxy-trust.test.ts'
+          fixed,final=core.read_bytes(),fixture.read_bytes()
+          git=lambda *args:subprocess.check_output(['git',*args],text=True).strip()
+          subprocess.run(['git','fetch','origin',base,'--depth=1'],check=True)
+          (w/'reports').mkdir(exist_ok=True)
+          expected=['proxy_preflight_warns_when_disabled_trust_ignores_valid_cidrs','proxy_preflight_warns_when_default_trust_ignores_configured_cidrs','proxy_preflight_reports_ignored_cidrs_with_other_operational_warnings','proxy_preflight_cli_json_prints_warnings_without_starting_or_failing','proxy_preflight_cli_text_prints_warnings_without_starting_or_failing']
+          def execute(label):
+              output=w/('reports/hono-proxy-preflight-'+label+'.xml')
+              q=subprocess.run(['bun','test',str(fixture),'--reporter=junit','--reporter-outfile='+str(output)],capture_output=True,text=True)
+              print(q.stdout+q.stderr,end='')
+              cases=list(ET.parse(output).iter('testcase'))
+              assert len(cases)==9 and all(x.find('error') is None and x.find('skipped') is None for x in cases)
+              failed=sorted(x.attrib['name'] for x in cases if x.find('failure') is not None)
+              return dict(tests=9,passed=9-len(failed),failed=len(failed),failedNames=failed,names=[x.attrib['name'] for x in cases],exit=q.returncode,sourceBlob=git('hash-object',str(core)),fixtureBlob=git('hash-object',str(fixture)),sourceSHA256=hashlib.sha256(core.read_bytes()).hexdigest(),fixtureSHA256=hashlib.sha256(fixture.read_bytes()).hexdigest())
+          try:
+              core.write_bytes(subprocess.check_output(['git','show',base+':src/config-preflight.ts']))
+              old=execute('original')
+              assert (old['passed'],old['failed'],old['exit'])==(4,5,1) and old['failedNames']==sorted(expected)
+              assert old['sourceBlob']==git('rev-parse',base+':src/config-preflight.ts') and fixture.read_bytes()==final
+              print('HONO_PROXY_PREFLIGHT_ORIGINAL '+json.dumps(old),flush=True)
+          finally:
+              core.write_bytes(fixed)
+          restored=execute('restored')
+          assert (restored['passed'],restored['failed'],restored['exit'])==(9,0,0)
+          assert restored['sourceBlob']==git('rev-parse',source+':src/config-preflight.ts') and fixture.read_bytes()==final
+          assert subprocess.run(['git','diff','--exit-code','--','src/config-preflight.ts','tests/config-preflight-proxy-trust.test.ts']).returncode==0
+          print('HONO_PROXY_PREFLIGHT_FIXED_REPLAY '+json.dumps(restored),flush=True)
+          PY
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - name: Summarize exact-source proxy preflight coverage
+        run: |
+          python - <<'PY'
+          """完整806包含新增九项；原版、恢复和安装回放不重复加入产品总数。"""
+          import json,os,re,subprocess,xml.etree.ElementTree as ET
+          from pathlib import Path
+          w=Path.cwd();source=os.environ['SOURCE_SHA'];base=os.environ['BASE_SHA']
+          git=lambda *args:subprocess.check_output(['git',*args],text=True).strip()
+          paths=['README.md','README.zh-CN.md','src/config-preflight.ts','tests/config-preflight-proxy-trust.test.ts']
+          blobs={p:git('rev-parse',source+':'+p) for p in paths}
+          assert git('rev-parse','HEAD')==source and all(git('hash-object',p)==blob for p,blob in blobs.items())
+          manifests={p:git('hash-object',p) for p in ['package.json','package-lock.json']}
+          assert all(blob==git('rev-parse',base+':'+p) for p,blob in manifests.items())
+          cases=list(ET.parse(w/'reports/junit.xml').iter('testcase'))
+          assert len(cases)==806 and all(x.find(tag) is None for x in cases for tag in ['failure','error','skipped'])
+          methods=[x.attrib['name'] for x in cases if x.attrib['name'].startswith('proxy_preflight_')]
+          assert len(methods)==len(set(methods))==9
+          blocks=[x for x in (w/'coverage/lcov.info').read_text().split('end_of_record') if re.search(r'(?m)^SF:(?:.*/)?src/config-preflight\.ts$',x)]
+          assert len(blocks)==1
+          coverage={key:int(re.search(r'(?m)^'+key+r':(\d+)$',blocks[0])[1]) for key in ['LF','LH','FNF','FNH']}
+          assert 0<coverage['LH']<=coverage['LF'] and 0<coverage['FNH']<=coverage['FNF']
+          result=dict(source=source,base=base,sourceBlobs=blobs,manifestBlobs=manifests,tests=806,passed=806,failed=0,skipped=0,newTestsExecuted=methods,preflightCoverage=coverage,defaultTestTimeoutPreserved=True,runtimeIdentityPolicyUnchanged=True,node=subprocess.check_output(['node','--version'],text=True).strip(),bun=subprocess.check_output(['bun','--version'],text=True).strip(),realPaymentOrRPCClaimed=False)
+          (w/'reports/hono-proxy-preflight-fixed.json').write_text(json.dumps(result,indent=2)+'\n')
+          print('HONO_PROXY_PREFLIGHT_FIXED '+json.dumps(result),flush=True)
+          PY
+      - run: npm run build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        run: bun dist/acceptance-report.js > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed preflight and source boundary
+        run: |
+          python - <<'PY'
+          """绑定官方安装consumer和包字节，只调整公开import及CLI文件位置执行同九项测试。"""
+          import base64,hashlib,json,os,subprocess,tarfile,xml.etree.ElementTree as ET
+          from pathlib import Path
+          w=Path.cwd();consumer=Path(os.environ['RUNNER_TEMP'])/'package-smoke';package=consumer/'node_modules/kite-x402-hono'
+          version=json.loads((w/'package.json').read_text())['version'];archive=w/('kite-x402-hono-'+version+'.tgz')
+          integrity='sha512-'+base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+          assert json.loads((consumer/'package-lock.json').read_text())['packages']['node_modules/kite-x402-hono']['integrity']==integrity
+          bindings={}
+          with tarfile.open(archive) as tf:
+              for member in tf.getmembers():
+                  if not member.isfile():continue
+                  assert member.name.startswith('package/') and '..' not in Path(member.name).parts
+                  relative=member.name.removeprefix('package/');content=tf.extractfile(member).read()
+                  assert (package/relative).read_bytes()==content
+                  if relative.startswith('dist/') or relative in {'README.md','README.zh-CN.md'}:
+                      assert (w/relative).read_bytes()==content
+                  bindings[relative]=hashlib.sha256(content).hexdigest()
+          assert all(p in bindings for p in ['dist/index.js','dist/cli.js','dist/config-preflight.js','dist/config-preflight.d.ts','README.md','README.zh-CN.md','package.json'])
+          def audit(path):
+              q=subprocess.run(['npm','audit','--omit=dev','--audit-level=high','--json'],cwd=path,capture_output=True,text=True)
+              assert q.returncode==0
+              result=json.loads(q.stdout)['metadata']['vulnerabilities'];assert result['total']==0
+              return result
+          root_audit,consumer_audit=audit(w),audit(consumer)
+          area=consumer/'.hono-proxy-preflight-public-entry';area.mkdir()
+          original=(w/'tests/config-preflight-proxy-trust.test.ts').read_text()
+          a='from "../src/index.js"';b='from "kite-x402-hono"'
+          x='"../src/cli.ts"';y='"../node_modules/kite-x402-hono/dist/cli.js"'
+          assert original.count(a)==original.count(x)==1
+          adapted=original.replace(a,b).replace(x,y)
+          assert adapted.replace(b,a).replace(y,x)==original
+          (area/'proxy-preflight.test.ts').write_text(adapted)
+          (area/'network-guard.mjs').write_text('globalThis.fetch = () => { throw new Error("Parent fetch prohibited in preflight regressions"); };\n')
+          junit=area/'junit.xml'
+          q=subprocess.run(['bun','test',str(area/'proxy-preflight.test.ts'),'--preload',str(area/'network-guard.mjs'),'--reporter=junit','--reporter-outfile='+str(junit)],cwd=consumer,capture_output=True,text=True)
+          print(q.stdout+q.stderr,end='');assert q.returncode==0
+          cases=list(ET.parse(junit).iter('testcase'));assert len(cases)==9 and all(x.find(tag) is None for x in cases for tag in ['failure','error','skipped'])
+          resolve=subprocess.check_output(['bun','-e','console.log(import.meta.resolve("kite-x402-hono"));'],cwd=consumer,text=True).strip()
+          assert resolve.endswith('/package-smoke/node_modules/kite-x402-hono/dist/index.js')
+          assert (package/'dist/cli.js').is_file()
+          assert subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()==os.environ['SOURCE_SHA']
+          report=dict(source=os.environ['SOURCE_SHA'],archive=archive.name,integrity=integrity,sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),packageFiles=len(bindings),fileBindings=bindings,allInstalledFilesMatchTarball=True,distAndReadmeMatchBuild=True,rootProductionAudit=root_audit,consumerProductionAudit=consumer_audit,consumerLockSHA256=hashlib.sha256((consumer/'package-lock.json').read_bytes()).hexdigest(),installedTests=9,installedTestNames=[x.attrib['name'] for x in cases],actualPackageEntry=resolve,actualCLIEntry=str(package/'dist/cli.js'),originalFixtureSHA256=hashlib.sha256(original.encode()).hexdigest(),adaptedFixtureSHA256=hashlib.sha256(adapted.encode()).hexdigest(),importAdapter=dict(assertionBodiesChanged=False,helperRuntimeChanged=False,fixtureChanges='one public import and CLI executable location only',cliArgumentAndEnvironmentPolicyUnchanged=True),defaultTimeoutPreserved=True,parentFetchProhibited=True,allNetworkingProhibited=False,childNetworkInterceptionClaimed=False,offlineCLIProvenByOccupiedPortAndExitZero=True,cliEndpointsLoopback=True,realWalletSigningRPCOrPayment=False)
+          (w/'reports/hono-proxy-preflight-package.json').write_text(json.dumps(report,indent=2)+'\n')
+          print('HONO_PROXY_PREFLIGHT_PACKAGE '+json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
