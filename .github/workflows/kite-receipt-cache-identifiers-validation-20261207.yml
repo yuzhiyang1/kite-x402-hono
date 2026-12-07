@@ -1,0 +1,107 @@
+name: Exact receipt identifier source validation
+on:
+  push:
+    branches: [codex/validate-receipt-cache-identifiers-20261207]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: d4036eb70a4ceb1a814e620b5fbd4f6d9a1342a9
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "d4036eb70a4ceb1a814e620b5fbd4f6d9a1342a9"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - name: Replay identical receipt identifier regressions
+        run: |
+          git fetch origin 4b734c841374d08cd9c74180177c64442b2ee303 --depth=1
+          node --input-type=module <<'RECEIPT_REPLAY_JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { execFileSync, spawnSync } from 'node:child_process';
+          const path='src/services/receiptMemoryCache.ts';
+          const fixed=readFileSync(path);
+          function focused(mode,status,pass,fail) {
+            const q=spawnSync('bun',['test','tests/receipt-cache-identifiers.test.ts'],{encoding:'utf8'});
+            process.stdout.write(q.stdout); process.stderr.write(q.stderr);
+            assert.equal(q.signal,null); assert.equal(q.status,status);
+            const text=(q.stdout+q.stderr).replace(/\x1b\[[0-9;]*m/g,'');
+            assert.match(text,new RegExp('^ '+pass+' pass$','m'));
+            assert.match(text,new RegExp('^ '+fail+' fail$','m'));
+            assert.match(text,/Ran 19 tests across 1 file/);
+            console.log(JSON.stringify({mode,tests:19,pass,fail,sameFinalFixture:true}));
+          }
+          try {
+            writeFileSync(path,execFileSync('git',['show','4b734c841374d08cd9c74180177c64442b2ee303:'+path]));
+            focused('original',1,3,16);
+          } finally { writeFileSync(path,fixed); }
+          execFileSync('git',['diff','--exit-code'],{stdio:'inherit'});
+          focused('fixed',0,19,0);
+          RECEIPT_REPLAY_JS
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - run: npm run build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        run: bun dist/acceptance-report.js > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed receipt cache identifiers
+        run: |
+          cd "$RUNNER_TEMP/package-smoke"
+          bun run - <<'INSTALLED_RECEIPT_JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync,writeFileSync} from 'node:fs';
+          import {spawnSync} from 'node:child_process';
+          const original=readFileSync(process.env.GITHUB_WORKSPACE+'/tests/receipt-cache-identifiers.test.ts','utf8');
+          const from='../src/services/receiptMemoryCache.js';
+          assert.equal(original.split(from).length,2);
+          const adapted=original.replace(from,'kite-x402-hono');
+          assert.equal(adapted.replace('kite-x402-hono',from),original);
+          writeFileSync('installed-receipt-identifiers.test.ts',adapted);
+          const q=spawnSync('bun',['test','installed-receipt-identifiers.test.ts'],{encoding:'utf8'});
+          process.stdout.write(q.stdout);process.stderr.write(q.stderr);
+          assert.equal(q.signal,null);assert.equal(q.status,0);
+          const output=(q.stdout+q.stderr).replace(/\x1b\[[0-9;]*m/g,'');
+          assert.match(output,/^ 19 pass$/m);assert.match(output,/^ 0 fail$/m);
+          assert.match(output,/Ran 19 tests across 1 file/);
+          console.log(JSON.stringify({installedReceiptCacheIdentifiers:true,sameNineteenAssertionBodies:true,publicAPI:true,realPayment:false}));
+          INSTALLED_RECEIPT_JS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
