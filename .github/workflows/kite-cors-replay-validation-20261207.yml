@@ -1,0 +1,134 @@
+name: Exact CORS replay source validation
+on:
+  push:
+    branches: [codex/validate-cors-idempotent-replay-20261207]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 6e023ea510a2f6cc9d9d3c49b8cc6b14d04636b2
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "6e023ea510a2f6cc9d9d3c49b8cc6b14d04636b2"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - name: Replay original and fixed gateway CORS with identical final tests
+        run: |
+          git fetch origin 4b734c841374d08cd9c74180177c64442b2ee303 --depth=1
+          node --input-type=module <<'CORS_REPLAY_JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { execFileSync, spawnSync } from 'node:child_process';
+          const path = 'src/middleware/corsAllowlistValidator.ts';
+          const fixed = readFileSync(path);
+          function focused(mode, expectedStatus, pass, fail) {
+            const result = spawnSync('bun', ['test', 'tests/cors-idempotent-replay.test.ts'], {encoding: 'utf8'});
+            process.stdout.write(result.stdout);
+            process.stderr.write(result.stderr);
+            assert.equal(result.signal, null);
+            assert.equal(result.status, expectedStatus);
+            const text = (result.stdout + result.stderr).replace(/\x1b\[[0-9;]*m/g, '');
+            assert.match(text, new RegExp('^ '+pass+' pass$', 'm'));
+            assert.match(text, new RegExp('^ '+fail+' fail$', 'm'));
+            assert.match(text, /Ran 4 tests across 1 file/);
+            console.log(JSON.stringify({mode, tests: 4, pass, fail, actualGatewayAndCache: true, sameFinalFixture: true, realPayment: false}));
+          }
+          try {
+            writeFileSync(path, execFileSync('git', ['show', '4b734c841374d08cd9c74180177c64442b2ee303:' + path]));
+            focused('original', 1, 2, 2);
+          } finally {
+            writeFileSync(path, fixed);
+          }
+          execFileSync('git', ['diff', '--exit-code', '--', path], {stdio: 'inherit'});
+          focused('fixed', 0, 4, 0);
+          execFileSync('git', ['diff', '--exit-code'], {stdio: 'inherit'});
+          CORS_REPLAY_JS
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - run: npm run build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        run: bun dist/acceptance-report.js > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed public package CORS replay
+        run: |
+          cd "$RUNNER_TEMP/package-smoke"
+          bun --input-type=module <<'INSTALLED_CORS_JS'
+          import assert from 'node:assert/strict';
+          import { Hono } from 'hono';
+          import { createApp, loadConfig, IdempotencyCache, corsAllowlistValidator } from 'kite-x402-hono';
+
+          // 仅从刚安装的包导入公开入口，不借用源码目录中的测试辅助函数。
+          assert.match(import.meta.resolve('kite-x402-hono'), /package-smoke\/node_modules\/kite-x402-hono\/dist\/index\.js$/);
+          const events = [];
+          const config = loadConfig({ PAY_TO: '0x1234567890123456789012345678901234567890', UPSTREAM_URL: 'https://upstream.example', KITE_NETWORK: 'testnet', LOG_ENABLED: 'false' });
+          const gateway = createApp(config, {
+            idempotencyCache: new IdempotencyCache(),
+            facilitator: {
+              getSupported: async () => ({kinds: [{x402Version: 2, scheme: 'exact', network: config.chain.network}], extensions: [], signers: {}}),
+              verify: async () => { events.push('verify'); return {isValid: true, payer: '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd'}; },
+              settle: async () => { events.push('settle'); return {success: true, transaction: '0xmock-transaction-not-on-chain', network: config.chain.network}; },
+            },
+            fetchUpstream: async () => { events.push('upstream'); return Response.json({result: 'fixture response'}); },
+          });
+          const challenge = await gateway.request('/v1/echo');
+          assert.equal(challenge.status, 402);
+          const accepted = JSON.parse(Buffer.from(challenge.headers.get('payment-required'), 'base64').toString()).accepts[0];
+          const fixture = Buffer.from(JSON.stringify({x402Version: 2, accepted, payload: {signature: '0xfixture', authorization: {from: '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd', to: config.payTo, value: accepted.amount, validAfter: '0', validBefore: '9999999999', nonce: '0x' + '00'.repeat(32)}}})).toString('base64');
+          const app = new Hono();
+          app.use('*', corsAllowlistValidator({allowedDomains: ['https://agent.example'], credentials: true}));
+          app.all('*', c => gateway.fetch(c.req.raw));
+          const headers = {origin: 'https://agent.example', 'payment-signature': fixture, 'idempotency-key': 'installed-cors-replay'};
+          const first = await app.request('/v1/echo', {headers});
+          const replay = await app.request('/v1/echo', {headers});
+          assert.equal(first.status, 200);
+          assert.equal(replay.status, 200);
+          assert.equal(await first.text(), await replay.text());
+          assert.equal(first.headers.get('idempotent-replayed'), null);
+          assert.equal(replay.headers.get('idempotent-replayed'), 'true');
+          assert.equal(replay.headers.get('payment-response'), first.headers.get('payment-response'));
+          assert.equal(replay.headers.get('access-control-allow-origin'), 'https://agent.example');
+          assert.equal(replay.headers.get('access-control-allow-credentials'), 'true');
+          assert.ok(replay.headers.get('access-control-expose-headers').toLowerCase().split(',').map(s => s.trim()).includes('idempotent-replayed'));
+          assert.deepEqual(events, ['verify', 'upstream', 'settle']);
+          console.log(JSON.stringify({installedCORSReplay: true, actualPublicPackageImport: true, firstStatus: first.status, replayStatus: replay.status, sameBody: true, sameReceipt: true, replayMarkerExposed: true, events, realPayment: false}));
+          INSTALLED_CORS_JS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
