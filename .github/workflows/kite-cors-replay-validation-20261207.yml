@@ -84,7 +84,7 @@ jobs:
       - name: Verify installed public package CORS replay
         run: |
           cd "$RUNNER_TEMP/package-smoke"
-          bun --input-type=module <<'INSTALLED_CORS_JS'
+          bun run - <<'INSTALLED_CORS_JS'
           import assert from 'node:assert/strict';
           import { Hono } from 'hono';
           import { createApp, loadConfig, IdempotencyCache, corsAllowlistValidator } from 'kite-x402-hono';
