@@ -1,0 +1,120 @@
+name: Exact traffic priority lifecycle model validation
+on:
+  push:
+    branches: [codex/validate-traffic-model-20261209]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 979c3b30536c6356c4a5fcc28622e0b6b7492a83
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "979c3b30536c6356c4a5fcc28622e0b6b7492a83"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - name: Verify model mutation sensitivity
+        run: |
+          node --input-type=module <<'MODEL_JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync,writeFileSync} from 'node:fs';
+          import {createHash} from 'node:crypto';
+          import {spawnSync,execFileSync} from 'node:child_process';
+          const path='src/traffic-shaper.ts', original=readFileSync(path,'utf8');
+          const fixture='tests/traffic-shaper-model.test.ts';
+          const fixtureSHA256=createHash('sha256').update(readFileSync(fixture)).digest('hex');
+          const changes=[
+           ['unchanged',null,null,6,0],
+           ['priority-direction','q.priority < prio','q.priority > prio',0,6],
+           ['fifo-ties','q.priority < prio','q.priority <= prio',0,6],
+           ['concurrency-admission','if (this.activeCount < this.config.maxConcurrency) {','if (this.activeCount <= this.config.maxConcurrency) {',0,6],
+           ['queued-failure-result','nextItem.reject(err);','nextItem.resolve(undefined);',0,6],
+           ['restored',null,null,6,0],
+          ];
+          try {
+           for(const [mode,before,after,pass,fail] of changes) {
+            if(before) assert.equal(original.split(before).length,2);
+            writeFileSync(path,before?original.replace(before,after):original);
+            assert.equal(createHash('sha256').update(readFileSync(fixture)).digest('hex'),fixtureSHA256);
+            const q=spawnSync('bun',['test',fixture],{encoding:'utf8',timeout:60000});
+            process.stdout.write(q.stdout);process.stderr.write(q.stderr);
+            assert.equal(q.signal,null);assert.equal(q.status,before?1:0);
+            const text=(q.stdout+q.stderr).replace(/\x1b\[[0-9;]*m/g,'');
+            assert.match(text,new RegExp('^ '+pass+' pass$','m'));
+            assert.match(text,new RegExp('^ '+fail+' fail$','m'));
+            assert.match(text,/Ran 6 tests across 1 file/);
+            if(before) assert.match(text,/expect\(received\)/);
+            console.log(JSON.stringify({trafficModelReplay:mode,pass,fail,sameFinalFixture:true,fixtureSHA256}));
+           }
+          } finally {writeFileSync(path,original);}
+          execFileSync('git',['diff','--exit-code'],{stdio:'inherit'});
+          MODEL_JS
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - run: npm run build
+        id: build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bun dist/acceptance-report.js --from-reports reports/local-acceptance.json reports/delivery-acceptance.json > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed traffic model
+        run: |
+          cd "$RUNNER_TEMP/package-smoke"
+          node --input-type=module <<'MODEL_JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync,writeFileSync} from 'node:fs';
+          import {createHash} from 'node:crypto';
+          import {spawnSync} from 'node:child_process';
+          const fixture=readFileSync(process.env.GITHUB_WORKSPACE+'/tests/traffic-shaper-model.test.ts','utf8');
+          const fixtureSHA256=createHash('sha256').update(fixture).digest('hex');
+          const from='../src/traffic-shaper.js';assert.equal(fixture.split(from).length,2);
+          const adapted=fixture.replace(from,'kite-x402-hono');
+          assert.equal(adapted.replace('kite-x402-hono',from),fixture);
+          writeFileSync('installed-traffic-model.test.ts',adapted);
+          const q=spawnSync('bun',['test','installed-traffic-model.test.ts'],{encoding:'utf8'});
+          process.stdout.write(q.stdout);process.stderr.write(q.stderr);
+          assert.equal(q.signal,null);assert.equal(q.status,0);
+          const text=(q.stdout+q.stderr).replace(/\x1b\[[0-9;]*m/g,'');
+          assert.match(text,/^ 6 pass$/m);assert.match(text,/^ 0 fail$/m);
+          console.log(JSON.stringify({installedTrafficModel:true,sameSixAssertionBodies:true,publicAPI:true,realPayment:false,fixtureSHA256}));
+          MODEL_JS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
