@@ -1,0 +1,122 @@
+name: Exact receipt memory retention validation
+on:
+  push:
+    branches: [codex/validate-receipt-memory-retention-20261209]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: e673fc962fa40ce6b758b116e6194945177e9f42
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "e673fc962fa40ce6b758b116e6194945177e9f42"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - name: Replay identical receipt memory retention behaviors
+        run: |
+          git fetch origin 3a254b7629cc93087de05196412876f919af5a56 --depth=1
+          node --input-type=module <<'AUDIT_REPLAY_JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { execFileSync, spawnSync } from 'node:child_process';
+          const path='src/services/receiptMemoryCache.ts';
+          const fixed=readFileSync(path);
+          function focused(mode) {
+            const q=spawnSync('bun',['test','tests/receipt-memory-retention.test.ts'],{encoding:'utf8'});
+            process.stdout.write(q.stdout);process.stderr.write(q.stderr);
+            assert.equal(q.signal,null);assert.equal(q.status,0);
+            const text=(q.stdout+q.stderr).replace(/\x1b\[[0-9;]*m/g,'');
+            assert.match(text,/^ 8 pass$/m);assert.match(text,/^ 0 fail$/m);
+            assert.match(text,/Ran 8 tests across 1 file/);
+            console.log(JSON.stringify({mode,tests:8,pass:8,fail:0,sameFinalFixture:true,functionalDefectClaimed:false}));
+          }
+          try {
+            writeFileSync(path,execFileSync('git',['show','3a254b7629cc93087de05196412876f919af5a56:'+path]));
+            focused('original');
+          } finally {writeFileSync(path,fixed);}
+          execFileSync('git',['diff','--exit-code'],{stdio:'inherit'});
+          focused('fixed');
+          AUDIT_REPLAY_JS
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - run: npm run build
+        id: build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bun dist/acceptance-report.js --from-reports reports/local-acceptance.json reports/delivery-acceptance.json > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed receipt memory retention
+        run: |
+          cd "$RUNNER_TEMP/package-smoke"
+          bun run - <<'INSTALLED_AUDIT_JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync,writeFileSync} from 'node:fs';
+          import {spawnSync} from 'node:child_process';
+          const original=readFileSync(process.env.GITHUB_WORKSPACE+'/tests/receipt-memory-retention.test.ts','utf8');
+          const from='../src/index.js';
+          assert.equal(original.split(from).length,2);
+          const adapted=original.replace(from,'kite-x402-hono');
+          assert.equal(adapted.replace('kite-x402-hono',from),original);
+          writeFileSync('installed-audit-retention.test.ts',adapted);
+          const q=spawnSync('bun',['test','installed-audit-retention.test.ts'],{encoding:'utf8'});
+          process.stdout.write(q.stdout);process.stderr.write(q.stderr);
+          assert.equal(q.signal,null);assert.equal(q.status,0);
+          const output=(q.stdout+q.stderr).replace(/\x1b\[[0-9;]*m/g,'');
+          assert.match(output,/^ 8 pass$/m);assert.match(output,/^ 0 fail$/m);
+          assert.match(output,/Ran 8 tests across 1 file/);
+          console.log(JSON.stringify({installedReceiptMemoryRetention:true,sameEightAssertionBodies:true,publicAPI:true,realPayment:false}));
+          const benchmark=readFileSync(process.env.GITHUB_WORKSPACE+'/benchmarks/receipt-memory-retention.mjs','utf8');
+          assert.equal(benchmark.split('../dist/index.js').length,2);
+          const consumer=benchmark.replace('../dist/index.js','kite-x402-hono');
+          assert.equal(consumer.replace('kite-x402-hono','../dist/index.js'),benchmark);
+          writeFileSync('installed-audit-retention-profile.mjs',consumer);
+          for(const runtime of ['node','bun']) {
+            const result=spawnSync(runtime,['installed-audit-retention-profile.mjs'],{encoding:'utf8'});
+            assert.equal(result.signal,null);assert.equal(result.status,0,result.stderr);
+            const data=JSON.parse(result.stdout.trim());
+            assert.equal(data.checksum,30000);
+            assert.deepEqual(data.rows.map(row=>row.capacity),[100,1000,10000]);
+            console.log(JSON.stringify({installedReceiptMemoryRetentionBenchmark:true,publicBenchmarkOnlyImportAdapted:true,runtime,data,realPayment:false}));
+          }
+          INSTALLED_AUDIT_JS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
