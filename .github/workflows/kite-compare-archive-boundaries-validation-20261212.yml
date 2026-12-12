@@ -1,0 +1,81 @@
+name: Exact archived comparison regression validation
+on:
+  push:
+    branches: [codex/validate-compare-archive-boundaries-20261212]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ac7a1e71618e7c4c271f13e45d52c7ded625aefa
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "ac7a1e71618e7c4c271f13e45d52c7ded625aefa"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - run: npm run build
+        id: build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bun dist/acceptance-report.js --from-reports reports/local-acceptance.json reports/delivery-acceptance.json > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed archived comparison regression
+        run: |
+          cd "$RUNNER_TEMP/package-smoke"
+          node --input-type=module <<'GZIP_BYTE_CONTRACT_JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync,writeFileSync} from 'node:fs';
+          import {createHash} from 'node:crypto';
+          import {execFileSync} from 'node:child_process';
+          const fixture=readFileSync(process.env.GITHUB_WORKSPACE+'/tests/acceptance-compare-archive-boundaries.test.ts','utf8');
+          const before='../src/acceptance-compare.ts';
+          const after='./node_modules/kite-x402-hono/dist/acceptance-compare.js';
+          assert.equal(fixture.split(before).length,2);
+          const adapted=fixture.replace(before,after);
+          assert.equal(adapted.replace(after,before),fixture);
+          writeFileSync('installed-compare-archive-boundaries.test.ts',adapted);
+          execFileSync('bun',['test','installed-compare-archive-boundaries.test.ts'],{stdio:'inherit'});
+          console.log(JSON.stringify({installedCompareArchives:true,actualInstalledOfflineCLI:true,sameThirteenAssertionBodies:true,fixtureSHA256:createHash('sha256').update(fixture).digest('hex'),realPayment:false}));
+          GZIP_BYTE_CONTRACT_JS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
