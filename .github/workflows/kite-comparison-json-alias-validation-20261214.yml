@@ -1,0 +1,100 @@
+name: Exact comparison JSON alias regression validation
+on:
+  push:
+    branches: [codex/validate-comparison-json-alias-20261214]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: f4bfafdb80d5a8bcd4d4bd4c7cc15f39489d4edd
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "f4bfafdb80d5a8bcd4d4bd4c7cc15f39489d4edd"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - run: npm run build
+        id: build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bun dist/acceptance-report.js --from-reports reports/local-acceptance.json reports/delivery-acceptance.json > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed JSON alias CLI controls
+        run: |
+          cd "$RUNNER_TEMP/package-smoke"
+          node --input-type=module <<'JSON_ALIAS_CLI_CONTROLS_JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
+          import {resolve} from 'node:path';
+          import {spawnSync} from 'node:child_process';
+          import {createHash} from 'node:crypto';
+
+          const packageDir=resolve('node_modules/kite-x402-hono');
+          const metadata=JSON.parse(readFileSync(resolve(packageDir,'package.json'),'utf8'));
+          const human=metadata.scripts['acceptance:compare'];
+          const json=metadata.scripts['acceptance:compare:json'];
+          assert.equal(json,human+' --json');
+          const names={diagnostics:['valid_configuration','invalid_configuration_rejected','service:/healthz','service:/readyz','service:/.well-known/x402','wrong_network_rejected','unpaid_challenge_matches','wrong_amount_rejected','wrong_recipient_rejected','post_challenge_matches','post_wrong_amount_rejected','post_request_preserved','no_payment_operations'],delivery:['unpaid','invalid_payment','success','upstream_failure','settlement_refused'],retries:['cached_success','upstream_recovery','refused_nonce']};
+          const baseline={schemaVersion:2,scope:'local-simulation-only',ok:true,suites:{diagnostics:true,delivery:true},checks:Object.entries(names).flatMap(([suite,values])=>values.map(name=>({suite,name,ok:true,reason:'passed'})))};
+          const current=structuredClone(baseline);current.ok=false;current.suites.diagnostics=false;Object.assign(current.checks[0],{ok:false,reason:'assertion_failed'});
+          mkdirSync('alias-cli-inputs');
+          writeFileSync('alias-cli-inputs/baseline.json',JSON.stringify(baseline));
+          writeFileSync('alias-cli-inputs/current.json',JSON.stringify(current));
+          writeFileSync('alias-cli-inputs/malformed.json','{');
+          function run(script,file='current.json') {
+            // 安装包只执行声明的 CLI 段；完整 npm 构建与脚本在源码三例中另行执行。
+            const tail=script.split('&&').at(-1).trim().split(/\s+/);
+            assert.equal(tail[0],'bun');assert.equal(tail[1],'dist/acceptance-compare.js');
+            return spawnSync('bun',[resolve(packageDir,tail[1]),...tail.slice(2),'alias-cli-inputs/baseline.json','alias-cli-inputs/'+file],{encoding:'utf8',timeout:5000});
+          }
+          const a=run(json);assert.equal(a.status,0);assert.equal(a.stderr,'');const parsed=JSON.parse(a.stdout);
+          assert.deepEqual(parsed.baseline,{ok:true,suites:baseline.suites});assert.deepEqual(parsed.current,{ok:false,suites:current.suites});
+          assert.deepEqual(parsed.outcomes,{overall:{before:true,after:false,change:'regressed'},suites:{diagnostics:{before:true,after:false,change:'regressed'},delivery:{before:true,after:true,change:'unchanged'}}});
+          assert.equal(parsed.checks.length,21);assert.deepEqual(parsed.checks.filter(x=>x.change!=='unchanged'),[{suite:'diagnostics',name:'valid_configuration',change:'regressed',before:{ok:true,reason:'passed'},after:{ok:false,reason:'assertion_failed'}}]);
+          const b=run(human);assert.equal(b.status,0);assert.equal(b.stderr,'');assert.match(b.stdout,/^Acceptance comparison\n/);assert.ok(b.stdout.includes('Checks: regressed 1, unchanged 20'));
+          const d=run(json,'malformed.json');assert.equal(d.status,1);assert.equal(d.stdout,'');assert.equal(d.stderr,'Current: Acceptance summary contains invalid JSON.\n');
+          assert.equal(readFileSync('alias-cli-inputs/baseline.json','utf8'),JSON.stringify(baseline));assert.equal(readFileSync('alias-cli-inputs/current.json','utf8'),JSON.stringify(current));
+          console.log(JSON.stringify({installedJsonAliasCLIControls:3,compiledPackageCLIExecuted:true,actualPackagedScriptFlagsUsed:true,rootNpmScriptExecuted:false,sameSourceAssertionBodiesClaimed:false,fixtureSHA256:createHash('sha256').update(readFileSync(process.env.GITHUB_WORKSPACE+'/tests/acceptance-compare-json-script.test.ts')).digest('hex'),realPayment:false}));
+          JSON_ALIAS_CLI_CONTROLS_JS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
