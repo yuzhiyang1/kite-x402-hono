@@ -1,0 +1,88 @@
+name: Exact nonce owner history regression validation
+on:
+  push:
+    branches: [codex/validate-nonce-owner-model-20261215]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 6179218da444ad0feca2e74349c8609de6959cd7
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "6179218da444ad0feca2e74349c8609de6959cd7"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: npm ci
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: |
+          mkdir -p reports
+          bun test --coverage --coverage-reporter=lcov --coverage-reporter=text --reporter=junit --reporter-outfile=reports/junit.xml
+      - run: npm run build
+        id: build
+      - name: Run local simulated acceptance
+        run: bun dist/local-acceptance.js --json > reports/local-acceptance.json
+      - name: Run simulated delivery acceptance
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bun dist/delivery-acceptance.js --json > reports/delivery-acceptance.json
+      - name: Create shareable acceptance summary
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bun dist/acceptance-report.js --from-reports reports/local-acceptance.json reports/delivery-acceptance.json > reports/acceptance-summary.md
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm pack
+      - name: Install and exercise the packed package
+        run: |
+          PACKAGE_VERSION=$(node -p 'require("./package.json").version')
+          PACKAGE="$GITHUB_WORKSPACE/kite-x402-hono-$PACKAGE_VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/package-smoke"
+          cd "$RUNNER_TEMP/package-smoke"
+          npm init -y
+          npm install "$PACKAGE"
+          bun node_modules/kite-x402-hono/dist/acceptance-report.js --json
+          bun node_modules/kite-x402-hono/dist/delivery-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/local-acceptance.js --json
+          bun node_modules/kite-x402-hono/dist/cli.js --help
+          test "$(bun node_modules/kite-x402-hono/dist/cli.js --version)" = "$PACKAGE_VERSION"
+          bun -e 'import { loadConfig, createApp } from "kite-x402-hono"; const app = createApp(loadConfig({PAY_TO: "0x1234567890123456789012345678901234567890", UPSTREAM_URL: "http://127.0.0.1:8081"})); const r = await app.request("/healthz"); if (r.status !== 200) process.exit(1); console.log(await r.text());'
+      - name: Verify installed nonce owner history regression
+        run: |
+          cd "$RUNNER_TEMP/package-smoke"
+          node --input-type=module <<'NONCE_OWNER_HISTORY_JS'
+          import fs from "node:fs";
+          import path from "node:path";
+          import crypto from "node:crypto";
+          import assert from "node:assert/strict";
+          import { spawnSync } from "node:child_process";
+          const fixture = fs.readFileSync(path.join(process.env.GITHUB_WORKSPACE, "tests/nonce-owner-history-model.test.ts"), "utf8");
+          assert.equal(crypto.createHash("sha256").update(fixture).digest("hex"), "b49567b7762114010d95bfb47bff1f104c80bb4013938b38353a2936e382bcb8");
+          const before = 'from "../src/nonce-guard.js";';
+          const after = 'from "kite-x402-hono";';
+          assert.equal(fixture.split(before).length - 1, 1);
+          const adapted = fixture.replace(before, after);
+          assert.equal(adapted.replace(after, before), fixture);
+          fs.writeFileSync("installed-nonce-owner-history.test.ts", adapted);
+          const child = spawnSync("bun", ["test", "installed-nonce-owner-history.test.ts"], { encoding: "utf8" });
+          process.stdout.write(child.stdout ?? "");
+          process.stdout.write(child.stderr ?? "");
+          assert.equal(child.status, 0);
+          assert.match(child.stderr, /\b4 pass\b/);
+          assert.match(child.stderr, /\b0 fail\b/);
+          console.log(JSON.stringify({ installedNonceOwnerHistory: true, sameFourAssertionBodies: true, fixtureSHA256: "b49567b7762114010d95bfb47bff1f104c80bb4013938b38353a2936e382bcb8", realPayment: false }));
+          NONCE_OWNER_HISTORY_JS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: test-and-package-evidence
+          path: |
+            coverage/
+            reports/
+            *.tgz
